@@ -460,24 +460,27 @@ class NettyConnector implements Connector {
             JerseyClientHandler clientHandler = new JerseyClientHandler(
                     jerseyRequest, responseAvailable, responseDone, redirectUriHistory, this, requestConfiguration, isHttp2);
             ch.pipeline().addLast(REQUEST_HANDLER, clientHandler);
-            // an outbound write failure (e.g. the stream rejected by the server after GOAWAY) must fail
-            // the request completion, or the invocation would wait for the read timeout
-            ch.pipeline().addLast(WRITE_FAILURE_HANDLER, new io.netty.channel.ChannelDuplexHandler() {
-                @Override
-                public void write(final ChannelHandlerContext ctx, final Object msg,
-                        final io.netty.channel.ChannelPromise promise) throws Exception {
-                    promise.addListener((io.netty.channel.ChannelFutureListener) future -> {
-                        if (!future.isSuccess()) {
-                            responseDone.completeExceptionally(future.cause());
-                        }
-                    });
-                    super.write(ctx, msg, promise);
-                }
-            });
+            if (isHttp2) {
+                // an outbound write failure on the HTTP/2 pipeline (e.g. the stream rejected by the
+                // server after GOAWAY) must fail the request completion, or the invocation would
+                // wait for the read timeout. The handler is installed for the HTTP/2 requests only,
+                // so the HTTP/1.1 write-failure behavior stays as it was.
+                ch.pipeline().addLast(WRITE_FAILURE_HANDLER, new io.netty.channel.ChannelDuplexHandler() {
+                    @Override
+                    public void write(final ChannelHandlerContext ctx, final Object msg,
+                            final io.netty.channel.ChannelPromise promise) throws Exception {
+                        promise.addListener((io.netty.channel.ChannelFutureListener) future -> {
+                            if (!future.isSuccess()) {
+                                responseDone.completeExceptionally(future.cause());
+                            }
+                        });
+                        super.write(ctx, msg, promise);
+                    }
+                });
+            }
 
             responseDone.whenComplete((_r, th) -> {
-               ch.pipeline().remove(READ_TIMEOUT_HANDLER);
-               ch.pipeline().remove(WRITE_FAILURE_HANDLER);
+               removePipelineHandlers(ch.pipeline(), READ_TIMEOUT_HANDLER, WRITE_FAILURE_HANDLER);
                ch.pipeline().remove(clientHandler);
 
                if (th == null) {

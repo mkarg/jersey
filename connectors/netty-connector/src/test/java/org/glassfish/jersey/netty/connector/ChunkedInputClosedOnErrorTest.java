@@ -156,7 +156,19 @@ public class ChunkedInputClosedOnErrorTest extends JerseyTest {
         }
         writerSetLatch.await();
         try {
-            return writer.get().getChunkedInput().isEndOfInput();
+            // the error handling closes the chunked input asynchronously to the request failure: the
+            // server's response can complete the invocation before the failing entity writer's
+            // close choreography (the chunked input retrieval blocks until the request was flushed)
+            // has run, so the closed state is awaited bounded instead of asserted instantaneously;
+            // the regression intent (the chunked input is not stuck open on error) is preserved
+            final long deadline = System.currentTimeMillis() + 5_000;
+            while (!writer.get().getChunkedInput().isEndOfInput()) {
+                if (System.currentTimeMillis() > deadline) {
+                    return false;
+                }
+                Thread.sleep(10);
+            }
+            return true;
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
