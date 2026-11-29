@@ -79,7 +79,6 @@ import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2Settings;
 import io.netty.handler.codec.http2.HttpToHttp2ConnectionHandler;
 import io.netty.handler.codec.http2.HttpToHttp2ConnectionHandlerBuilder;
-import io.netty.handler.codec.http2.InboundHttp2ToHttpAdapterBuilder;
 import io.netty.handler.ssl.ApplicationProtocolNames;
 import io.netty.handler.logging.LogLevel;
 import io.netty.handler.logging.LoggingHandler;
@@ -135,6 +134,13 @@ class NettyConnector implements Connector {
 
     static final String INACTIVE_POOLED_CONNECTION_HANDLER = "inactive_pooled_connection_handler";
     private static final String PRUNE_INACTIVE_POOL = "prune_inactive_pool";
+    private static final String WRITE_FAILURE_HANDLER = "jersey_write_failure_handler";
+
+    /**
+     * Set on an HTTP/2 channel when the server sent GOAWAY: the connection is draining and must not
+     * be reused by the connection pool for new requests.
+     */
+    static final io.netty.util.AttributeKey<Boolean> HTTP2_GOAWAY = io.netty.util.AttributeKey.valueOf("jerseyHttp2GoAway");
     private static final String READ_TIMEOUT_HANDLER = "read_timeout_handler";
     private static final String ALPN_IDLE_HANDLER = "alpn_idle_handler";
     private static final String REQUEST_HANDLER = "request_handler";
@@ -244,7 +250,10 @@ class NettyConnector implements Connector {
                        *  and then it will fail to remove the names with this exception.
                        */
                   }
-                  if (!chan.isOpen()) {
+                  if (!chan.isOpen() || Boolean.TRUE.equals(chan.attr(HTTP2_GOAWAY).get())) {
+                      // the channel is closed, or the server announced GOAWAY and is draining the
+                      // connection: it must not be reused, retire it from the pool
+                      chan.close();
                       chan = null;
                   }
                }
@@ -418,8 +427,6 @@ class NettyConnector implements Connector {
             // assert: it is ok to abort the entire response, if responseDone is completed exceptionally - in particular, nothing
             //         will leak
             final Channel ch = chan;
-            JerseyClientHandler clientHandler = new JerseyClientHandler(
-                    jerseyRequest, responseAvailable, responseDone, redirectUriHistory, this, requestConfiguration);
 
             // on a new HTTPS connection with the HTTP/2 enabled, wait for the ALPN result before the request
             // is written (the connection handlers must be installed first)
@@ -450,10 +457,27 @@ class NettyConnector implements Connector {
                 ch.pipeline().addLast(READ_TIMEOUT_HANDLER,
                         new IdleStateHandler(0, 0, requestConfiguration.readTimeout(), TimeUnit.MILLISECONDS));
             }
+            JerseyClientHandler clientHandler = new JerseyClientHandler(
+                    jerseyRequest, responseAvailable, responseDone, redirectUriHistory, this, requestConfiguration, isHttp2);
             ch.pipeline().addLast(REQUEST_HANDLER, clientHandler);
+            // an outbound write failure (e.g. the stream rejected by the server after GOAWAY) must fail
+            // the request completion, or the invocation would wait for the read timeout
+            ch.pipeline().addLast(WRITE_FAILURE_HANDLER, new io.netty.channel.ChannelDuplexHandler() {
+                @Override
+                public void write(final ChannelHandlerContext ctx, final Object msg,
+                        final io.netty.channel.ChannelPromise promise) throws Exception {
+                    promise.addListener((io.netty.channel.ChannelFutureListener) future -> {
+                        if (!future.isSuccess()) {
+                            responseDone.completeExceptionally(future.cause());
+                        }
+                    });
+                    super.write(ctx, msg, promise);
+                }
+            });
 
             responseDone.whenComplete((_r, th) -> {
                ch.pipeline().remove(READ_TIMEOUT_HANDLER);
+               ch.pipeline().remove(WRITE_FAILURE_HANDLER);
                ch.pipeline().remove(clientHandler);
 
                if (th == null) {
@@ -666,15 +690,14 @@ class NettyConnector implements Connector {
     private static HttpToHttp2ConnectionHandler createHttp2ConnectionHandler(
             NettyConnectorProvider.Config.RW requestConfiguration, URI requestUri, CompletableFuture<?> responseDone) {
         Http2Connection connection = new DefaultHttp2Connection(false);
-        // the HTTP/2 connection handler turns a stream error (e.g. the content limit exceeded in the inbound
-        // adapter) into RST_STREAM without failing the channel: the Jersey request completion has to be
+        // the HTTP/2 connection handler turns a stream error (e.g. the content limit exceeded in the
+        // listener) into RST_STREAM without failing the channel: the Jersey request completion has to be
         // failed explicitly, or the invocation would wait indefinitely (the default READ_TIMEOUT is unbounded)
+        // the incremental listener translates the inbound frames into the HTTP objects while they arrive,
+        // so the response is not buffered until END_STREAM (server-sent events, incremental downloads)
         Http2FrameListener delegatingListener = new DelegatingDecompressorFrameListener(
                 connection,
-                new InboundHttp2ToHttpAdapterBuilder(connection)
-                        .maxContentLength(requestConfiguration.maxHttp2ContentLength.get())
-                        .propagateSettings(true)
-                        .build());
+                new IncrementalHttp2FrameListener(connection, requestConfiguration.maxHttp2ContentLength.get()));
         Http2FrameListener listener = new Http2FrameListenerDecorator(delegatingListener) {
             @Override
             public int onDataRead(final ChannelHandlerContext ctx, final int streamId, final ByteBuf data,

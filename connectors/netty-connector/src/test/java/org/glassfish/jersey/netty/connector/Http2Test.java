@@ -51,6 +51,7 @@ import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
 import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
+import io.netty.handler.codec.http2.Http2ConnectionHandler;
 import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2HeadersFrame;
 import io.netty.handler.codec.http2.Http2MultiplexHandler;
@@ -160,6 +161,7 @@ public class Http2Test {
             final boolean isGoAway = String.valueOf(headers.path()).contains("/goaway");
             final boolean isRedirect = String.valueOf(headers.path()).contains("/redirect");
             final boolean isLarge = String.valueOf(headers.path()).contains("/large");
+            final boolean isSse = String.valueOf(headers.path()).contains("/sse");
 
             if (isInformational) {
                 // the final response is preceded by an informational (103 Early Hints) response
@@ -168,6 +170,18 @@ public class Http2Test {
                         .set("x-early-hints", "yes");
                 ctx.write(new DefaultHttp2HeadersFrame(earlyHints, false));
                 ctx.flush();
+            }
+
+            if (isGoAway) {
+                // announce the GOAWAY on the parent connection (not on the child stream): the
+                // last stream id 3 lets the current stream finish, but no new stream may be opened,
+                // while the TCP connection stays open (draining)
+                final Channel connection = ctx.channel().parent();
+                final Http2ConnectionHandler codec = connection.pipeline().get(Http2ConnectionHandler.class);
+                final ChannelHandlerContext codecCtx = connection.pipeline().context(codec);
+                codec.encoder().writeGoAway(codecCtx, 3, 0,
+                        Unpooled.EMPTY_BUFFER, connection.newPromise());
+                codecCtx.flush();
             }
 
             if (isRedirect) {
@@ -204,6 +218,13 @@ public class Http2Test {
                     }, 500L * (i + 1), TimeUnit.MILLISECONDS);
                 }
                 scheduler.shutdown();
+            } else if (isSse) {
+                // a server-sent-event-like stream: the response head is already written above
+                // (with the plain content type), the first chunk is delivered immediately,
+                // and the stream stays open
+                ctx.write(new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(
+                        "part1\n".getBytes(StandardCharsets.UTF_8)), false));
+
             } else if (isLarge) {
                 // a multi-MB response, streamed in chunks: exercises the HTTP/2 flow control
                 // (the initial window is much smaller than the body, so the server has to wait
@@ -230,9 +251,13 @@ public class Http2Test {
                 ctx.write(new DefaultHttp2DataFrame(content, true));
             }
             ctx.flush();
-            if (isGoAway) {
-                // the server announces the shutdown and closes the connection
-                ctx.channel().eventLoop().schedule(() -> ctx.channel().close(), 100, TimeUnit.MILLISECONDS);
+            if (isSse) {
+                // the second chunk and the END_STREAM follow with a delay: the client must be able
+                // to read the first chunk before END_STREAM (the incremental delivery)
+                ctx.channel().eventLoop().schedule(() -> {
+                    ctx.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(
+                            "part2\n".getBytes(StandardCharsets.UTF_8)), true));
+                }, 2_000, TimeUnit.MILLISECONDS);
             }
         }
     }
@@ -268,25 +293,6 @@ public class Http2Test {
                 // this verifies the entity writing over the HTTP/2 pipeline
                 assertEquals("echo:payload", response.readEntity(String.class));
                 assertEquals("POST", response.getHeaderString("x-http2-echo-method"));
-            }
-        }
-    }
-
-    @Test
-    public void testServerGoAwayAfterResponse() throws Exception {
-        // the first request succeeds, then the server sends GOAWAY (e.g. shutting down) and closes;
-        // the next request must transparently open a new connection instead of hanging or failing silently
-        try (Client client = http2Client()) {
-            try (Response response = client.target("http://localhost:" + port + "/goaway")
-                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
-                assertEquals(200, response.getStatus());
-                assertEquals(GET_RESPONSE, response.readEntity(String.class));
-            }
-            // the server has closed the connection: the connector must reconnect transparently
-            try (Response response = client.target("http://localhost:" + port + "/helloworld")
-                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
-                assertEquals(200, response.getStatus());
-                assertEquals(GET_RESPONSE, response.readEntity(String.class));
             }
         }
     }
@@ -344,6 +350,61 @@ public class Http2Test {
                     .request(MediaType.TEXT_PLAIN_TYPE).get()) {
                 assertEquals(200, response.getStatus());
                 assertEquals(GET_RESPONSE, response.readEntity(String.class));
+            }
+        }
+    }
+
+    /**
+     * A GOAWAY received over an HTTP/2 connection that stays open (draining) must retire the pooled
+     * connection: the next request has to open a new connection instead of reusing the draining one
+     * (which would be rejected by the server and could hang the invocation).
+     */
+    @Test
+    public void testServerGoAwayRetiresPooledConnection() {
+        try (Client client = http2Client()) {
+            // the first request succeeds; the server sends GOAWAY on the connection before the
+            // response, so the GOAWAY is surely received before the request completes
+            try (Response response = client.target("http://localhost:" + port + "/goaway")
+                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                assertEquals(200, response.getStatus());
+                assertEquals(GET_RESPONSE, response.readEntity(String.class));
+            }
+            // the TCP connection is still open, but draining: the connector must not reuse it
+            try (Response response = client.target("http://localhost:" + port + "/helloworld")
+                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                assertEquals(200, response.getStatus());
+                assertEquals(GET_RESPONSE, response.readEntity(String.class));
+            }
+        }
+        // the draining connection was retired, so a new connection was accepted for the next request
+        assertEquals(2, acceptedConnections.get());
+    }
+
+    /**
+     * The HTTP/2 translation is incremental: the response head and the first data chunk must be
+     * readable by the caller while the stream is still open, long before the END_STREAM arrives
+     * (as with server-sent events). Buffering the whole response until END_STREAM would make the
+     * first read block until the stream ends.
+     */
+    @Test
+    public void testIncrementalResponseBeforeEndOfStream() throws Exception {
+        try (Client client = http2Client()) {
+            final long start = System.nanoTime();
+            try (Response response = client.target("http://localhost:" + port + "/sse")
+                    .request("text/event-stream").get()) {
+                assertEquals(200, response.getStatus());
+                try (java.io.InputStream in = response.readEntity(java.io.InputStream.class)) {
+                    final byte[] firstChunk = new byte[16];
+                    final int first = in.read(firstChunk);
+                    final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                    // the server delays the END_STREAM by 2 seconds: the first chunk must be
+                    // readable clearly before that, i.e. while the stream is still open
+                    assertTrue(elapsedMillis < 1_500,
+                            "the first chunk was readable only after " + elapsedMillis + " ms");
+                    assertEquals("part1\n", new String(firstChunk, 0, first, StandardCharsets.UTF_8));
+                    // the rest follows with the END_STREAM
+                    assertEquals("part2\n", new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                }
             }
         }
     }
@@ -492,6 +553,11 @@ public class Http2Test {
                                                                  GET_RESPONSE.getBytes(StandardCharsets.UTF_8)));
                                          finalResponse.headers().set(HttpHeaderNames.CONTENT_TYPE,
                                                  MediaType.TEXT_PLAIN);
+                                         // a server-provided header that happens to start with the
+                                         // x-http2- prefix: it must pass through on the HTTP/1.1
+                                         // pipeline (the internal conversion headers only exist
+                                         // on the HTTP/2 conversion pipeline)
+                                         finalResponse.headers().set("x-http2-path", "/server-provided");
                                          ctx.writeAndFlush(finalResponse)
                                                  .addListener(io.netty.channel.ChannelFutureListener.CLOSE);
                                      }
@@ -508,6 +574,65 @@ public class Http2Test {
                         .request(MediaType.TEXT_PLAIN_TYPE).get()) {
                     assertEquals(200, response.getStatus());
                     assertEquals(GET_RESPONSE, response.readEntity(String.class));
+                    assertEquals("/server-provided", response.getHeaderString("x-http2-path"));
+                }
+            }
+        } finally {
+            if (http1Server != null) {
+                http1Server.close();
+            }
+            http1Group.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The 101 Switching Protocols response ends the HTTP exchange itself instead of preceding a final
+     * response: it must be surfaced to the caller as it is, instead of being skipped as an
+     * informational response (which would leave the invocation waiting until timeout).
+     */
+    @Test
+    public void testHttp1SwitchingProtocolsSurfacesResponse() throws InterruptedException {
+        // a plain HTTP/1.1 server that answers with a 101 Switching Protocols (ending the exchange)
+        final NioEventLoopGroup http1Group = new NioEventLoopGroup(1);
+        Channel http1Server = null;
+        try {
+            final ServerBootstrap http1 = new ServerBootstrap();
+            http1.group(http1Group)
+                 .channel(NioServerSocketChannel.class)
+                 .childHandler(new ChannelInitializer<SocketChannel>() {
+                     @Override
+                     protected void initChannel(SocketChannel ch) {
+                         ch.pipeline().addLast(new io.netty.handler.codec.http.HttpServerCodec(),
+                                 new io.netty.handler.codec.http.HttpObjectAggregator(1 << 16),
+                                 new SimpleChannelInboundHandler<io.netty.handler.codec.http.FullHttpRequest>() {
+                                     @Override
+                                     protected void channelRead0(final ChannelHandlerContext ctx,
+                                             final io.netty.handler.codec.http.FullHttpRequest request) {
+                                         final io.netty.handler.codec.http.DefaultHttpResponse switchingProtocols =
+                                                 new io.netty.handler.codec.http.DefaultHttpResponse(
+                                                         io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
+                                                         io.netty.handler.codec.http.HttpResponseStatus
+                                                                 .SWITCHING_PROTOCOLS);
+                                         switchingProtocols.headers().set("upgrade", "websocket");
+                                         ctx.writeAndFlush(switchingProtocols);
+                                         ctx.writeAndFlush(
+                                                 io.netty.handler.codec.http.LastHttpContent.EMPTY_LAST_CONTENT);
+                                     }
+                                 });
+                     }
+                 });
+            http1Server = http1.bind(0).sync().channel();
+            final int http1Port = ((InetSocketAddress) http1Server.localAddress()).getPort();
+
+            final ClientConfig config = new ClientConfig();
+            config.connectorProvider(new NettyConnectorProvider());
+            // a bounded read timeout, so a regression (the skipped 101) fails fast instead of hanging
+            config.property(org.glassfish.jersey.client.ClientProperties.READ_TIMEOUT, 5_000);
+            try (Client client = ClientBuilder.newClient(config)) {
+                try (Response response = client.target("http://localhost:" + http1Port + "/helloworld")
+                        .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                    assertEquals(101, response.getStatus());
+                    assertEquals("websocket", response.getHeaderString("upgrade"));
                 }
             }
         } finally {

@@ -87,15 +87,29 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
      */
     private boolean awaitingFinalResponse;
 
+    /**
+     * Whether this request runs over the HTTP/2 conversion pipeline: only then the response head
+     * is surfaced to the caller while the stream is still open, and only then the internal
+     * x-http2-* conversion headers are filtered from the response.
+     */
+    private final boolean http2;
+
     JerseyClientHandler(ClientRequest request, CompletableFuture<ClientResponse> responseAvailable,
                         CompletableFuture<?> responseDone, Set<URI> redirectUriHistory, NettyConnector connector,
                         NettyConnectorProvider.Config.RW requestConfiguration) {
+        this(request, responseAvailable, responseDone, redirectUriHistory, connector, requestConfiguration, false);
+    }
+
+    JerseyClientHandler(ClientRequest request, CompletableFuture<ClientResponse> responseAvailable,
+                        CompletableFuture<?> responseDone, Set<URI> redirectUriHistory, NettyConnector connector,
+                        NettyConnectorProvider.Config.RW requestConfiguration, boolean http2) {
         this.redirectUriHistory = redirectUriHistory;
         this.jerseyRequest = request;
         this.responseAvailable = responseAvailable;
         this.responseDone = responseDone;
         this.requestConfiguration = requestConfiguration;
         this.connector = connector;
+        this.http2 = http2;
         // Follow redirects by default
         requestConfiguration.followRedirects(jerseyRequest);
         requestConfiguration.maxRedirects(jerseyRequest);
@@ -122,17 +136,25 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
        }
     }
 
+    /**
+     * Whether the status code is a redirect status that this handler follows (subject to the
+     * follow-redirects setting).
+     */
+    private boolean isFollowedRedirectStatus(final int statusCode) {
+        return Boolean.TRUE.equals(requestConfiguration.followRedirects())
+                && (statusCode == ResponseStatus.Redirect3xx.MOVED_PERMANENTLY_301.getStatusCode()
+                        || statusCode == ResponseStatus.Redirect3xx.FOUND_302.getStatusCode()
+                        || statusCode == ResponseStatus.Redirect3xx.SEE_OTHER_303.getStatusCode()
+                        || statusCode == ResponseStatus.Redirect3xx.TEMPORARY_REDIRECT_307.getStatusCode()
+                        || statusCode == ResponseStatus.Redirect3xx.PERMANENT_REDIRECT_308.getStatusCode());
+    }
+
     protected void notifyResponse(ChannelHandlerContext ctx) {
        if (jerseyResponse != null) {
           ClientResponse cr = jerseyResponse;
           jerseyResponse = null;
           int responseStatus = cr.getStatus();
-          if (Boolean.TRUE.equals(requestConfiguration.followRedirects())
-                  && (responseStatus == ResponseStatus.Redirect3xx.MOVED_PERMANENTLY_301.getStatusCode()
-                          || responseStatus == ResponseStatus.Redirect3xx.FOUND_302.getStatusCode()
-                          || responseStatus == ResponseStatus.Redirect3xx.SEE_OTHER_303.getStatusCode()
-                          || responseStatus == ResponseStatus.Redirect3xx.TEMPORARY_REDIRECT_307.getStatusCode()
-                          || responseStatus == ResponseStatus.Redirect3xx.PERMANENT_REDIRECT_308.getStatusCode())) {
+          if (isFollowedRedirectStatus(responseStatus)) {
               String location = cr.getHeaderString(HttpHeaders.LOCATION);
               if (location == null || location.isEmpty()) {
                   responseAvailable.completeExceptionally(new RedirectException(LocalizationMessages.REDIRECT_NO_LOCATION()));
@@ -201,9 +223,12 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
         }
         if (msg instanceof HttpResponse) {
             final HttpResponse response = (HttpResponse) msg;
-            if (response.status().code() >= 100 && response.status().code() < 200) {
+            final int statusCode = response.status().code();
+            if (statusCode >= 100 && statusCode < 200 && statusCode != 101) {
                 // an informational response (e.g. 100 Continue or 103 Early Hints) only precedes the final
-                // response: it must not complete the request, the final response is awaited instead
+                // response: it must not complete the request, the final response is awaited instead.
+                // The 101 Switching Protocols is excluded: it does not precede a final response, but ends
+                // the HTTP exchange itself, so it has to be surfaced to the caller as it is.
                 awaitingFinalResponse = true;
                 return;
             }
@@ -227,11 +252,12 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
             }, jerseyRequest);
 
             for (Map.Entry<String, String> entry : response.headers().entries()) {
-                // the Netty HTTP/2 conversion adds the internal x-http2-* extension headers
-                // (stream id, weight, ...) to the converted response: they are protocol-internal
-                // routing details and must not leak into the client response. Only the known internal
-                // names are filtered, so a server-provided header starting with x-http2- is kept.
-                if (!HTTP2_INTERNAL_HEADERS.contains(entry.getKey().toLowerCase())) {
+                // over HTTP/2, the conversion adds the internal x-http2-* extension headers (stream id,
+                // weight, ...) to the converted response: they are protocol-internal routing details and
+                // must not leak into the client response. Only the known internal names are filtered,
+                // and only on the HTTP/2 conversion pipeline, so a server-provided header that merely
+                // starts with x-http2- is kept, and the HTTP/1.1 responses are not filtered at all.
+                if (!http2 || !HTTP2_INTERNAL_HEADERS.contains(entry.getKey().toLowerCase())) {
                     jerseyResponse.getHeaders().add(entry.getKey(), entry.getValue());
                 }
             }
@@ -241,6 +267,15 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
             responseDone.whenComplete((_r, th) -> nis.complete(th));
 
             jerseyResponse.setEntityStream(nis);
+
+            if (http2 && !isFollowedRedirectStatus(statusCode)) {
+                // the HTTP/2 translation is incremental: the response body is published into the entity
+                // stream while it arrives, so the response is surfaced to the caller as soon as the
+                // head is known, instead of waiting for END_STREAM (server-sent events, incremental
+                // downloads). Responses that may be followed as a redirect stay buffered, because the
+                // redirect decision needs the completed response.
+                responseAvailable.complete(jerseyResponse);
+            }
         }
         if (msg instanceof HttpContent) {
 
