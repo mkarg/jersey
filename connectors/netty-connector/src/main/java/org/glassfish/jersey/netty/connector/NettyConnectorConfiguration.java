@@ -37,6 +37,7 @@ class NettyConnectorConfiguration<N extends NettyConnectorConfiguration<N>> exte
 
     /* package */ final NullableRef<NettyConnectionController> connectionController = NullableRef.empty();
     /* package */ final Ref<Boolean> enableHttp2 = NullableRef.empty();
+    /* package */ final Ref<Boolean> http2EarlyResponse = NullableRef.empty();
     /* package */ final NullableRef<Boolean> enableHostnameVerification = NullableRef.empty();
     /* package */ final Ref<Integer> expect100ContTimeout = NullableRef.empty();
     /* package */ final NullableRef<Boolean> filterHeadersForProxy = NullableRef.empty();
@@ -103,6 +104,18 @@ class NettyConnectorConfiguration<N extends NettyConnectorConfiguration<N>> exte
      */
     public N enableHttp2(boolean enable) {
         enableHttp2.set(enable);
+        return self();
+    }
+
+    /**
+     * Set whether the HTTP/2 response is surfaced to the caller as soon as the response head is
+     * known, while the response body is still being received.
+     *
+     * @param early surface the response head early.
+     * @return updated configuration.
+     */
+    public N http2EarlyResponse(boolean early) {
+        http2EarlyResponse.set(early);
         return self();
     }
 
@@ -282,6 +295,7 @@ class NettyConnectorConfiguration<N extends NettyConnectorConfiguration<N>> exte
             this.redirectController.setNonEmpty(other.redirectController);
             this.connectionController.setNonEmpty(other.connectionController);
             ((NullableRef<Boolean>) this.enableHttp2).setNonEmpty((NullableRef<Boolean>) other.enableHttp2);
+            ((NullableRef<Boolean>) this.http2EarlyResponse).setNonEmpty((NullableRef<Boolean>) other.http2EarlyResponse);
             this.enableHostnameVerification.setNonEmpty(other.enableHostnameVerification);
             ((NullableRef<Integer>) this.maxHttp2ContentLength).setNonEmpty((NullableRef<Integer>) other.maxHttp2ContentLength);
             ((NullableRef<Integer>) this.expect100ContTimeout).setNonEmpty((NullableRef<Integer>) other.expect100ContTimeout);
@@ -302,6 +316,7 @@ class NettyConnectorConfiguration<N extends NettyConnectorConfiguration<N>> exte
         public N init() {
             Read.super.init();
             enableHttp2(Boolean.FALSE);
+            http2EarlyResponse(NettyClientProperties.DEFAULT_HTTP2_EARLY_RESPONSE_VALUE);
             enableSslHostnameVerification(Boolean.TRUE);
             expect100ContinueTimeout(NettyClientProperties.DEFAULT_EXPECT_100_CONTINUE_TIMEOUT_VALUE);
             filterHeadersForProxy(Boolean.TRUE);
@@ -337,6 +352,18 @@ class NettyConnectorConfiguration<N extends NettyConnectorConfiguration<N>> exte
          */
         /* package */ N enableHttp2(ClientRequest request) {
             enableHttp2.set(request.resolveProperty(prefixed(NettyClientProperties.ENABLE_HTTP2), enableHttp2.get()));
+            return this.self();
+        }
+
+        /**
+         * Update the {@link #http2EarlyResponse(boolean)} setting by the HTTP client request properties.
+         *
+         * @param request the HTTP client request.
+         * @return updated configuration.
+         */
+        /* package */ N http2EarlyResponse(ClientRequest request) {
+            http2EarlyResponse.set(request.resolveProperty(prefixed(NettyClientProperties.HTTP2_EARLY_RESPONSE),
+                    http2EarlyResponse.get()));
             return this.self();
         }
 

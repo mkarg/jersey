@@ -83,6 +83,37 @@ public class NettyClientProperties {
 
     /**
      * <p>
+     *     Whether the HTTP/2 response is surfaced to the caller as soon as the response head (the
+     *     status and the headers) is known, while the response body is still being received: the
+     *     entity stream can then be read while the HTTP/2 stream is still open (server-sent events,
+     *     incremental downloads), and the response body is not buffered until the stream ends.
+     * </p>
+     * <p>
+     *     When {@code false}, the invocation blocks until the response is fully received (the
+     *     classic semantics): a failure of the body delivery is then reported by the invocation
+     *     itself (a {@code ProcessingException} instead of the response), while with the early
+     *     surfacing enabled the invocation returns the response head and the failure is reported
+     *     while reading the entity stream. Responses that are followed as a redirect are always
+     *     fully received before the redirect is followed.
+     * </p>
+     * <p>
+     *     The name of the configuration property is <tt>{@value}</tt>.
+     * </p>
+     * @since 4.x
+     */
+    public static final String HTTP2_EARLY_RESPONSE = "jersey.config.client.netty.http2EarlyResponse";
+
+    /**
+     * The default value of HTTP2_EARLY_RESPONSE.
+     * <p/>
+     * The value is used only when the HTTP/2 protocol is used.
+     *
+     * @since 4.x
+     */
+    public static final Boolean DEFAULT_HTTP2_EARLY_RESPONSE_VALUE = Boolean.TRUE;
+
+    /**
+     * <p>
      *     Filter the HTTP headers for requests (CONNECT) towards the proxy except for PROXY-prefixed and HOST headers when {@code true}.
      * </p>
      * <p>

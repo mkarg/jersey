@@ -200,6 +200,7 @@ class NettyConnector implements Connector {
                         .fromRequest(jerseyRequest)
                         .enableHttp2(jerseyRequest)
                         .maxHttp2ContentLength(jerseyRequest)
+                        .http2EarlyResponse(jerseyRequest)
                         .readTimeout(jerseyRequest)
                         .expect100ContinueTimeout(jerseyRequest);
         final int readTimeout = requestConfiguration.readTimeout();
@@ -365,7 +366,7 @@ class NettyConnector implements Connector {
                                          }
                                          if (ApplicationProtocolNames.HTTP_2.equals(protocol)) {
                                              p.addLast(createHttp2ConnectionHandler(requestConfiguration,
-                                                     requestUri, responseDone));
+                                                     requestUri));
                                              p.addLast(new ChunkedWriteHandler());
                                              http2Negotiated.complete(Boolean.TRUE);
                                          } else {
@@ -396,7 +397,7 @@ class NettyConnector implements Connector {
 
                      if (enableHttp2) {
                          // the cleartext HTTP/2 (h2c) prior knowledge: the HTTP/2 preface is sent directly
-                         p.addLast(createHttp2ConnectionHandler(requestConfiguration, requestUri, responseDone));
+                         p.addLast(createHttp2ConnectionHandler(requestConfiguration, requestUri));
                          p.addLast(new ChunkedWriteHandler());
                          http2Negotiated.complete(Boolean.TRUE);
                      } else {
@@ -691,7 +692,7 @@ class NettyConnector implements Connector {
     }
 
     private static HttpToHttp2ConnectionHandler createHttp2ConnectionHandler(
-            NettyConnectorProvider.Config.RW requestConfiguration, URI requestUri, CompletableFuture<?> responseDone) {
+            NettyConnectorProvider.Config.RW requestConfiguration, URI requestUri) {
         Http2Connection connection = new DefaultHttp2Connection(false);
         // the HTTP/2 connection handler turns a stream error (e.g. the content limit exceeded in the
         // listener) into RST_STREAM without failing the channel: the Jersey request completion has to be
@@ -708,7 +709,7 @@ class NettyConnector implements Connector {
                 try {
                     return super.onDataRead(ctx, streamId, data, padding, endOfStream);
                 } catch (Http2Exception e) {
-                    forwardStreamError(ctx, responseDone, e);
+                    forwardStreamError(ctx, e);
                     throw e;
                 }
             }
@@ -719,7 +720,7 @@ class NettyConnector implements Connector {
                 try {
                     super.onHeadersRead(ctx, streamId, headers, padding, endStream);
                 } catch (Http2Exception e) {
-                    forwardStreamError(ctx, responseDone, e);
+                    forwardStreamError(ctx, e);
                     throw e;
                 }
             }
@@ -735,20 +736,15 @@ class NettyConnector implements Connector {
     }
 
     /**
-     * Forwards a local HTTP/2 stream error (e.g. the content limit exceeded in the inbound adapter) to the
-     * request completion. The error is fired through the pipeline, so the currently installed
-     * {@link JerseyClientHandler} receives it via its exceptionCaught and fails its own responseDone —
-     * this connection-scoped listener only retains the first request's responseDone, which is already
-     * completed when the channel is reused. The retained future is the fallback for the first request,
-     * for the case the request handler has not been installed yet.
+     * Forwards a local HTTP/2 stream error (e.g. the content limit exceeded in the inbound listener) to
+     * the request completion: the error is fired through the pipeline, so the currently installed
+     * {@link JerseyClientHandler} receives it via its exceptionCaught and fails its own responseDone.
+     * This connector runs exactly one in-flight request per connection, so the installed handler is
+     * always the right recipient; if no request is in flight (the channel is pooled between the
+     * requests), the error reaches the pipeline tail and is logged by Netty.
      */
-    private static void forwardStreamError(final ChannelHandlerContext ctx, CompletableFuture<?> responseDone,
-            Http2Exception e) {
-        if (ctx.pipeline().get(REQUEST_HANDLER) != null) {
-            ctx.fireExceptionCaught(e);
-        } else {
-            responseDone.completeExceptionally(e);
-        }
+    private static void forwardStreamError(final ChannelHandlerContext ctx, Http2Exception e) {
+        ctx.fireExceptionCaught(e);
     }
 
     /**

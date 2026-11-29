@@ -46,7 +46,17 @@ import static io.netty.handler.codec.http2.Http2Exception.streamError;
  * request, through the error forwarding of the {@code NettyConnector}).
  * <p>
  * The GOAWAY receipt is recorded on the channel, so the connection pool retires the draining
- * connection instead of reusing it.
+ * connection instead of reusing it; the in-flight streams the GOAWAY does not cover anymore
+ * (streams with an id greater than the announced last stream id) are failed immediately instead
+ * of waiting for a response the server will never send.
+ * <p>
+ * <b>Design decision:</b> this connector runs exactly one in-flight request per HTTP/2 connection
+ * (the connection pool hands a channel to a single request at a time), and this listener is
+ * connection-scoped for that reason: the translated frames are not routed by the stream id, so
+ * concurrent streams on one connection are not supported (server push is rejected for the same
+ * reason, see {@code NettyConnector.createHttp2ConnectionHandler}). The single-in-flight design
+ * lets the error forwarding deliver every stream error to the one currently installed request
+ * handler; supporting true multiplexing would require stream-id-based routing instead.
  */
 final class IncrementalHttp2FrameListener extends Http2EventAdapter {
 
@@ -64,6 +74,15 @@ final class IncrementalHttp2FrameListener extends Http2EventAdapter {
         this.connection = connection;
         this.streamStateKey = connection.newKey();
         this.maxContentLength = maxContentLength;
+        // the per-stream state is created when the stream is added (i.e. when the request is
+        // written), not when the first response frame arrives, so the streams with an in-flight
+        // request but no response head yet are tracked too (e.g. for the GOAWAY invalidation)
+        connection.addListener(this);
+    }
+
+    @Override
+    public void onStreamAdded(final Http2Stream stream) {
+        stream.setProperty(streamStateKey, new StreamState());
     }
 
     @Override
@@ -91,6 +110,8 @@ final class IncrementalHttp2FrameListener extends Http2EventAdapter {
             state = new StreamState();
             stream.setProperty(streamStateKey, state);
         }
+        // the stream is tracked since it was added (the request was written): it carries an
+        // in-flight request even before the first response frame arrives
         if (headers.contains(io.netty.handler.codec.http2.Http2Headers.PseudoHeaderName.STATUS.value())) {
             // every HEADERS frame carrying a :status is a response head: the informational responses
             // (e.g. 103 Early Hints) precede the final response on the same stream, so each of them is
@@ -150,5 +171,32 @@ final class IncrementalHttp2FrameListener extends Http2EventAdapter {
         // the server announced it will not accept new streams on this connection anymore: mark the
         // channel, so the connection pool retires the draining connection instead of reusing it
         ctx.channel().attr(NettyConnector.HTTP2_GOAWAY).set(Boolean.TRUE);
+        final boolean[] inFlight = {false};
+        connection.forEachActiveStream(stream -> {
+            final StreamState state = stream.getProperty(streamStateKey);
+            if (state == null || state.ended) {
+                return true;
+            }
+            // the state exists since the request was written, so this covers the streams whose
+            // response did not even start yet, too
+            if (stream.id() > lastStreamId) {
+                // the GOAWAY does not cover this stream anymore: the server will never respond
+                // to it, so the request has to fail now instead of waiting for the read timeout
+                state.ended = true;
+                ctx.fireExceptionCaught(streamError(stream.id(), Http2Error.STREAM_CLOSED,
+                        "The server sent GOAWAY: the stream %d will not be processed anymore"
+                                + " (lastStreamId=%d, errorCode=%d)", stream.id(), lastStreamId, errorCode));
+            } else {
+                // the stream the GOAWAY still covers may complete normally
+                inFlight[0] = true;
+            }
+            return true;
+        });
+        if (!inFlight[0]) {
+            // no stream is pending that the GOAWAY would let finish: the connection is draining
+            // with nothing left to wait for, so retire it right away instead of letting it idle
+            // in the pool until the next checkout or the idle prune
+            ctx.close();
+        }
     }
 }

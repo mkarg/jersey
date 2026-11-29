@@ -159,6 +159,7 @@ public class Http2Test {
             final boolean isInformational = String.valueOf(headers.path()).contains("/informational");
             final boolean isSmall = String.valueOf(headers.path()).contains("/small");
             final boolean isGoAway = String.valueOf(headers.path()).contains("/goaway");
+            final boolean isGoAwayDooms = String.valueOf(headers.path()).contains("/goaway-dooms");
             final boolean isRedirect = String.valueOf(headers.path()).contains("/redirect");
             final boolean isLarge = String.valueOf(headers.path()).contains("/large");
             final boolean isSse = String.valueOf(headers.path()).contains("/sse");
@@ -170,6 +171,19 @@ public class Http2Test {
                         .set("x-early-hints", "yes");
                 ctx.write(new DefaultHttp2HeadersFrame(earlyHints, false));
                 ctx.flush();
+            }
+
+            if (isGoAwayDooms) {
+                // announce the GOAWAY with a last stream id that does not cover the in-flight
+                // stream (3), and never respond: the client has to fail the request because of
+                // the GOAWAY instead of waiting for the read timeout
+                final Channel connection = ctx.channel().parent();
+                final Http2ConnectionHandler codec = connection.pipeline().get(Http2ConnectionHandler.class);
+                final ChannelHandlerContext codecCtx = connection.pipeline().context(codec);
+                codec.encoder().writeGoAway(codecCtx, 1, 0,
+                        Unpooled.EMPTY_BUFFER, connection.newPromise());
+                codecCtx.flush();
+                return;
             }
 
             if (isGoAway) {
@@ -378,6 +392,53 @@ public class Http2Test {
         }
         // the draining connection was retired, so a new connection was accepted for the next request
         assertEquals(2, acceptedConnections.get());
+    }
+
+    /**
+     * A GOAWAY whose last stream id does not cover the in-flight stream means the server will
+     * never respond to it: the request has to fail immediately because of the GOAWAY, instead of
+     * waiting for the read timeout.
+     */
+    @Test
+    public void testGoAwayDoomingInFlightStreamFailsRequest() {
+        final ClientConfig config = new ClientConfig();
+        config.connectorProvider(new NettyConnectorProvider());
+        config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
+        // a bounded read timeout, so a regression (waiting for the response) fails fast instead of hanging
+        config.property(org.glassfish.jersey.client.ClientProperties.READ_TIMEOUT, 5_000);
+        try (Client client = ClientBuilder.newClient(config)) {
+            final ProcessingException e = assertThrows(ProcessingException.class, () -> {
+                client.target("http://localhost:" + port + "/goaway-dooms")
+                        .request(MediaType.TEXT_PLAIN_TYPE).get(String.class);
+            });
+            assertTrue(e.getMessage() != null && e.getMessage().contains("GOAWAY"),
+                    "the request must fail because of the GOAWAY, but failed with: " + e.getMessage());
+        }
+    }
+
+    /**
+     * With the early response surfacing opted out (HTTP2_EARLY_RESPONSE=false), the invocation
+     * blocks until the response is fully received: the classic semantics, in which a failure of
+     * the body delivery is reported by the invocation itself.
+     */
+    @Test
+    public void testEarlyResponseOptOutWaitsForEndOfStream() {
+        final ClientConfig config = new ClientConfig();
+        config.connectorProvider(new NettyConnectorProvider());
+        config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
+        config.property(NettyClientProperties.HTTP2_EARLY_RESPONSE, Boolean.FALSE);
+        try (Client client = ClientBuilder.newClient(config)) {
+            final long start = System.nanoTime();
+            try (Response response = client.target("http://localhost:" + port + "/sse")
+                    .request("text/event-stream").get()) {
+                assertEquals(200, response.getStatus());
+                // the invocation must have waited for the END_STREAM (the server delays it by 2 s)
+                final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertTrue(elapsedMillis >= 1_900,
+                        "the invocation returned before the stream ended (after " + elapsedMillis + " ms)");
+                assertEquals("part1\npart2\n", response.readEntity(String.class));
+            }
+        }
     }
 
     /**

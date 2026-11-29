@@ -151,6 +151,14 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
 
     protected void notifyResponse(ChannelHandlerContext ctx) {
        if (jerseyResponse != null) {
+          if (http2 && !Boolean.TRUE.equals(requestConfiguration.http2EarlyResponse.get())
+                  && !responseDone.isDone()) {
+              // the classic semantics is opted in (HTTP2_EARLY_RESPONSE=false): the response is
+              // surfaced to the caller only when it is fully received, not already when the head
+              // is known (this handler is notified on every channelReadComplete, i.e. potentially
+              // while the response body is still being received)
+              return;
+          }
           ClientResponse cr = jerseyResponse;
           jerseyResponse = null;
           int responseStatus = cr.getStatus();
@@ -268,12 +276,16 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
 
             jerseyResponse.setEntityStream(nis);
 
-            if (http2 && !isFollowedRedirectStatus(statusCode)) {
+            if (http2 && !isFollowedRedirectStatus(statusCode)
+                    && Boolean.TRUE.equals(requestConfiguration.http2EarlyResponse.get())) {
                 // the HTTP/2 translation is incremental: the response body is published into the entity
                 // stream while it arrives, so the response is surfaced to the caller as soon as the
                 // head is known, instead of waiting for END_STREAM (server-sent events, incremental
                 // downloads). Responses that may be followed as a redirect stay buffered, because the
-                // redirect decision needs the completed response.
+                // redirect decision needs the completed response. The early surfacing is the HTTP/2
+                // default, but it is opt-out-able (HTTP2_EARLY_RESPONSE), as it changes the failure
+                // semantics: a failure of the body delivery is then reported while reading the entity
+                // stream, not by the invocation itself.
                 responseAvailable.complete(jerseyResponse);
             }
         }
