@@ -417,6 +417,32 @@ public class Http2Test {
     }
 
     /**
+     * The delivery of the HTTP/2 response body is paced by its consumption: the window updates are
+     * granted only as the reader consumes the bytes, so even a slow reader (incremental download
+     * with pauses) must receive the whole response, chunk by chunk, over the flow control window.
+     */
+    @Test
+    public void testFlowControlPacesDeliveryToReaderSpeed() throws Exception {
+        try (Client client = http2Client()) {
+            try (Response response = client.target("http://localhost:" + port + "/large")
+                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                assertEquals(200, response.getStatus());
+                long read = 0;
+                try (java.io.InputStream in = response.readEntity(java.io.InputStream.class)) {
+                    final byte[] chunk = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(chunk)) >= 0) {
+                        read += n;
+                        // read slower than the server could deliver: the delivery must follow
+                        Thread.sleep(2);
+                    }
+                }
+                assertEquals(5L * 1024 * 1024, read);
+            }
+        }
+    }
+
+    /**
      * With the early response surfacing opted out (HTTP2_EARLY_RESPONSE=false), the invocation
      * blocks until the response is fully received: the classic semantics, in which a failure of
      * the body delivery is reported by the invocation itself.

@@ -43,6 +43,7 @@ import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpResponse;
+import io.netty.handler.codec.http2.Http2Exception;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.timeout.IdleStateEvent;
 import org.glassfish.jersey.uri.internal.JerseyUriBuilder;
@@ -134,6 +135,43 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
        } else {
           responseDone.completeExceptionally(new IOException("Stream closed"));
        }
+    }
+
+    /**
+     * Attaches the consumed-bytes notification to the entity stream, so the HTTP/2 flow control
+     * window updates are granted only as the reader consumes the response bytes: the delivery of
+     * the response body is paced by its consumption (backpressure), so the response body cannot
+     * accumulate in the client memory beyond the flow control window, no matter how large the
+     * response is.
+     *
+     * @param ctx the channel context of the HTTP/2 conversion pipeline.
+     * @param response the translated response head, carrying the internal stream id header.
+     * @param nis the entity stream the response body is published into.
+     */
+    private static void attachFlowControlCallback(final ChannelHandlerContext ctx, final HttpResponse response,
+            final NettyInputStream nis) {
+        final Integer streamId = response.headers().getInt(
+                io.netty.handler.codec.http2.HttpConversionUtil.ExtensionHeaderNames.STREAM_ID.text());
+        final io.netty.handler.codec.http2.HttpToHttp2ConnectionHandler connectionHandler =
+                ctx.pipeline().get(io.netty.handler.codec.http2.HttpToHttp2ConnectionHandler.class);
+        if (streamId == null || connectionHandler == null) {
+            return;
+        }
+        final io.netty.handler.codec.http2.Http2Stream stream = connectionHandler.connection().stream(streamId);
+        if (stream == null) {
+            return;
+        }
+        nis.setConsumedCallback(consumed -> ctx.channel().eventLoop().execute(() -> {
+            try {
+                connectionHandler.connection().local().flowController().consumeBytes(stream, consumed);
+                // the WINDOW_UPDATE frames the flow controller writes are not flushed by the read
+                // cycle (this runs asynchronously to it), so the flush is done here explicitly
+                ctx.channel().flush();
+            } catch (final RuntimeException | Http2Exception e) {
+                // the stream may be closed before its remaining buffered bytes were consumed: the
+                // window of a closed stream is irrelevant, so the notification is dropped
+            }
+        }));
     }
 
     /**
@@ -276,17 +314,28 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
 
             jerseyResponse.setEntityStream(nis);
 
-            if (http2 && !isFollowedRedirectStatus(statusCode)
-                    && Boolean.TRUE.equals(requestConfiguration.http2EarlyResponse.get())) {
-                // the HTTP/2 translation is incremental: the response body is published into the entity
-                // stream while it arrives, so the response is surfaced to the caller as soon as the
-                // head is known, instead of waiting for END_STREAM (server-sent events, incremental
-                // downloads). Responses that may be followed as a redirect stay buffered, because the
-                // redirect decision needs the completed response. The early surfacing is the HTTP/2
-                // default, but it is opt-out-able (HTTP2_EARLY_RESPONSE), as it changes the failure
-                // semantics: a failure of the body delivery is then reported while reading the entity
-                // stream, not by the invocation itself.
-                responseAvailable.complete(jerseyResponse);
+            if (http2) {
+                final boolean surfacedEarly = !isFollowedRedirectStatus(statusCode)
+                        && Boolean.TRUE.equals(requestConfiguration.http2EarlyResponse.get());
+                // the surfacing decision doubles as the flow control decision: the caller reads the
+                // entity stream while it is delivered exactly when the response is surfaced early, so
+                // the HTTP/2 window updates may be deferred until the reader consumed the bytes
+                // (backpressure); otherwise the caller waits for the completed response, so the
+                // window updates must be granted immediately as the bytes arrive
+                ctx.channel().attr(NettyConnector.HTTP2_DEFER_FLOW_CONTROL).set(surfacedEarly);
+                if (surfacedEarly) {
+                    attachFlowControlCallback(ctx, response, nis);
+                    // the HTTP/2 translation is incremental: the response body is published into the
+                    // entity stream while it arrives, so the response is surfaced to the caller as
+                    // soon as the head is known, instead of waiting for END_STREAM (server-sent
+                    // events, incremental downloads). Responses that may be followed as a redirect
+                    // stay buffered, because the redirect decision needs the completed response. The
+                    // early surfacing is the HTTP/2 default, but it is opt-out-able
+                    // (HTTP2_EARLY_RESPONSE), as it changes the failure semantics: a failure of the
+                    // body delivery is then reported while reading the entity stream, not by the
+                    // invocation itself.
+                    responseAvailable.complete(jerseyResponse);
+                }
             }
         }
         if (msg instanceof HttpContent) {

@@ -45,6 +45,13 @@ import static io.netty.handler.codec.http2.Http2Exception.streamError;
  * aggregation of the whole body either: exceeding the limit fails the stream (and the Jersey
  * request, through the error forwarding of the {@code NettyConnector}).
  * <p>
+ * The delivery of the response body is paced by its consumption: when the caller reads the entity
+ * stream while the stream is delivered (the response is surfaced early, see {@code JerseyClientHandler}),
+ * the flow control window updates are deferred until the reader consumed the bytes (the listener
+ * consumes the padding immediately, and the data bytes as the reader reports the consumption), so
+ * the response body cannot accumulate in the client memory beyond the flow control window, no
+ * matter how large the response is or how slowly the caller reads.
+ * <p>
  * The GOAWAY receipt is recorded on the channel, so the connection pool retires the draining
  * connection instead of reusing it; the in-flight streams the GOAWAY does not cover anymore
  * (streams with an id greater than the announced last stream id) are failed immediately instead
@@ -148,7 +155,14 @@ final class IncrementalHttp2FrameListener extends Http2EventAdapter {
             state.ended = true;
             ctx.fireChannelRead(LastHttpContent.EMPTY_LAST_CONTENT);
         }
-        return data.readableBytes() + padding;
+        // the flow control: the data bytes are consumed by the request handler's flow control
+        // callback as the caller reads the entity stream (the decision is made on the channel,
+        // because the caller reads while the stream is delivered exactly when the response is
+        // surfaced early); otherwise, when the caller waits for the completed response, the bytes
+        // are consumed immediately as they arrive. The padding is always consumed immediately: it
+        // is not delivered to the caller, so its consumption cannot be deferred.
+        final boolean deferFlowControl = Boolean.TRUE.equals(ctx.channel().attr(NettyConnector.HTTP2_DEFER_FLOW_CONTROL).get());
+        return deferFlowControl ? padding : data.readableBytes() + padding;
     }
 
     @Override

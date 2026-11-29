@@ -141,6 +141,17 @@ class NettyConnector implements Connector {
      * be reused by the connection pool for new requests.
      */
     static final io.netty.util.AttributeKey<Boolean> HTTP2_GOAWAY = io.netty.util.AttributeKey.valueOf("jerseyHttp2GoAway");
+
+    /**
+     * Set on an HTTP/2 channel by the request handler while the response head is processed, carrying
+     * the decision whether the caller reads the entity stream while it is delivered (the response is
+     * surfaced early): the incremental frame listener then defers the HTTP/2 flow control window
+     * updates until the reader consumed the bytes, so the delivery of the response body is paced by
+     * its consumption (backpressure) and cannot accumulate in the client memory beyond the flow
+     * control window.
+     */
+    static final io.netty.util.AttributeKey<Boolean> HTTP2_DEFER_FLOW_CONTROL =
+            io.netty.util.AttributeKey.valueOf("jerseyHttp2DeferFlowControl");
     private static final String READ_TIMEOUT_HANDLER = "read_timeout_handler";
     private static final String ALPN_IDLE_HANDLER = "alpn_idle_handler";
     private static final String REQUEST_HANDLER = "request_handler";
