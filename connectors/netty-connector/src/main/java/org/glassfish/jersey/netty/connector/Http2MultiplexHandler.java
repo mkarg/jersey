@@ -1,0 +1,364 @@
+/*
+ * Copyright (c) 2026 Oracle and/or its affiliates. All rights reserved.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Eclipse Public License v. 2.0, which is available at
+ * http://www.eclipse.org/legal/epl-2.0.
+ *
+ * This Source Code may also be made available under the following Secondary
+ * Licenses when the conditions for such availability set forth in the
+ * Eclipse Public License v. 2.0 are satisfied: GNU General Public License,
+ * version 2 with the GNU Classpath Exception, which is available at
+ * https://www.gnu.org/software/classpath/license.html.
+ *
+ * SPDX-License-Identifier: EPL-2.0 OR GPL-2.0 WITH Classpath-exception-2.0
+ */
+
+package org.glassfish.jersey.netty.connector;
+
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.handler.codec.http.HttpContent;
+import io.netty.handler.codec.http.HttpResponse;
+import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.codec.http2.Http2Connection;
+import io.netty.handler.codec.http2.Http2Exception;
+import io.netty.handler.codec.http2.Http2HeadersFrame;
+import io.netty.handler.codec.http2.Http2Stream;
+import io.netty.util.concurrent.Future;
+
+/**
+ * The stream router of the multiplexed HTTP/2 requests: one instance lives in the pipeline of every
+ * HTTP/2 connection and dispatches the translated response parts to the request handler of the
+ * stream they belong to, so many requests share one connection concurrently (the HTTP/2
+ * multiplexing).
+ * <p>
+ * <b>Binding:</b> the stream id is allocated by the HTTP/2 connection handler when the request head
+ * is written, on the channel's event loop. {@link #begin(JerseyClientHandler, Runnable)} enqueues
+ * the request state together with the request head write as one event loop task, and the stream
+ * creation (which happens synchronously inside that write) binds the allocated stream id to the
+ * enqueued state: the event loop serializes the tasks, so the binding is race free.
+ * <p>
+ * <b>Capacity:</b> a server announces how many concurrent streams it accepts
+ * (SETTINGS_MAX_CONCURRENT_STREAMS); opening more streams would be refused. Until the server's
+ * settings are received, only one stream per fresh connection is opened; afterwards the announced
+ * value governs, and a request that does not fit anymore is refused by
+ * {@link #begin(JerseyClientHandler, Runnable)} so the caller opens another connection.
+ * <p>
+ * <b>Routing:</b> the response head arrives with the internal stream id header (set by the Netty
+ * HTTP/2 conversion), the content chunks and the stream failures arrive as the
+ * {@link Http2StreamContent} / {@link Http2StreamFailure} markers of the incremental frame
+ * listener. The consumption of the flow controlled bytes is decided here per stream: the streams
+ * that are surfaced early are consumed by their reader (backpressure), everything else (buffered
+ * delivery, failed or unknown streams) is consumed immediately as the bytes arrive.
+ */
+final class Http2MultiplexHandler extends ChannelDuplexHandler {
+
+    /** A routed content chunk of one HTTP/2 stream. */
+    static final class Http2StreamContent extends io.netty.handler.codec.http.DefaultHttpContent {
+
+        private final int streamId;
+
+        Http2StreamContent(final int streamId, final ByteBuf content) {
+            super(content);
+            this.streamId = streamId;
+        }
+
+        int streamId() {
+            return streamId;
+        }
+    }
+
+    /** The end of the response body of one HTTP/2 stream (the END_STREAM). */
+    static final class Http2StreamEnd {
+
+        private final int streamId;
+
+        Http2StreamEnd(final int streamId) {
+            this.streamId = streamId;
+        }
+
+        int streamId() {
+            return streamId;
+        }
+    }
+
+    /** A failure of one HTTP/2 stream (RST_STREAM, or the GOAWAY invalidation). */
+    static final class Http2StreamFailure {
+
+        private final int streamId;
+        private final Throwable cause;
+
+        Http2StreamFailure(final int streamId, final Throwable cause) {
+            this.streamId = streamId;
+            this.cause = cause;
+        }
+
+        int streamId() {
+            return streamId;
+        }
+
+        Throwable cause() {
+            return cause;
+        }
+    }
+
+    /** The marker the incremental frame listener fires when the server's settings arrived. */
+    static final Http2SettingsReceived HTTP2_SETTINGS_RECEIVED = new Http2SettingsReceived();
+
+    /** The server's settings arrived (the stream capacity is known now). */
+    static final class Http2SettingsReceived {
+    }
+
+    private static final CharSequence STREAM_ID_HEADER =
+            io.netty.handler.codec.http2.HttpConversionUtil.ExtensionHeaderNames.STREAM_ID.text();
+
+    /** The per-request state of one multiplexed stream. */
+    private final class StreamBinding {
+        private final JerseyClientHandler handler;
+        private boolean failed;
+
+        StreamBinding(final JerseyClientHandler handler) {
+            this.handler = handler;
+        }
+    }
+
+    private final Http2Connection connection;
+    private final ArrayDeque<JerseyClientHandler> pending = new ArrayDeque<>();
+    private final Map<Integer, StreamBinding> streams = new HashMap<>();
+    private final AtomicBoolean settingsReceived = new AtomicBoolean(false);
+    private final CountDownLatch settingsLatch = new CountDownLatch(1);
+
+    private volatile int readTimeoutMillis;
+
+    Http2MultiplexHandler(final Http2Connection connection) {
+        this.connection = connection;
+        // the binding of the allocated stream ids to the request states: onStreamAdded runs on the
+        // event loop, synchronously inside the request head write, in the order of the pending queue
+        connection.addListener(new io.netty.handler.codec.http2.Http2EventAdapter() {
+            @Override
+            public void onStreamAdded(final Http2Stream stream) {
+                final JerseyClientHandler handler = pending.poll();
+                if (handler != null) {
+                    streams.put(stream.id(), new StreamBinding(handler));
+                }
+            }
+        });
+    }
+
+    /**
+     * The read timeout of the whole connection: the first request's configuration wins, as the
+     * timeout is a property of the connection, not of one of its streams (any stream's traffic
+     * resets the inactivity timer of all of them).
+     *
+     * @param readTimeoutMillis the inactivity timeout of the connection.
+     */
+    void readTimeout(final int readTimeoutMillis) {
+        this.readTimeoutMillis = readTimeoutMillis;
+    }
+
+    int readTimeout() {
+        return readTimeoutMillis;
+    }
+
+    /**
+     * The server's settings arrived: from now on the announced stream capacity governs.
+     */
+    void settingsReceived() {
+        settingsReceived.set(true);
+        settingsLatch.countDown();
+    }
+
+    /**
+     * Whether the request fits onto this connection: the capacity is the server's announced
+     * concurrent stream limit; until the server's settings are received only one stream is opened,
+     * so a fresh connection is never oversubscribed.
+     *
+     * @return the number of streams that may still be opened on this connection.
+     */
+    private int remainingCapacity() {
+        if (!settingsReceived.get()) {
+            return streams.isEmpty() && pending.isEmpty() ? 1 : 0;
+        }
+        final int serverCapacity = connection.remote().maxActiveStreams();
+        return serverCapacity - connection.numActiveStreams();
+    }
+
+    /**
+     * Begins a multiplexed request: the request state is bound to the stream id the connection
+     * handler allocates for the request head, and the head is written. Runs on the channel's event
+     * loop, in order with every other begin, so the binding is race free.
+     *
+     * @param handler the request's handler.
+     * @param requestHeadWrite the write of the request head (the stream is allocated within it).
+     * @return whether the request fits onto this connection ({@code false} = saturated: the caller
+     *         must open another connection).
+     */
+    boolean begin(final JerseyClientHandler handler, final Runnable requestHeadWrite) {
+        if (remainingCapacity() <= 0) {
+            return false;
+        }
+        try {
+            final Future<Boolean> accepted = ctx().channel().eventLoop()
+                    .submit(() -> {
+                        if (remainingCapacity() <= 0) {
+                            return false;
+                        }
+                        pending.add(handler);
+                        try {
+                            requestHeadWrite.run();
+                        } catch (final Throwable t) {
+                            pending.remove(handler);
+                            throw t;
+                        }
+                        return true;
+                    }).await();
+            return !accepted.isSuccess() || accepted.getNow();
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private ChannelHandlerContext ctx() {
+        return handlerAddedCtx;
+    }
+
+    private volatile ChannelHandlerContext handlerAddedCtx;
+
+    @Override
+    public void handlerAdded(final ChannelHandlerContext ctx) {
+        handlerAddedCtx = ctx;
+    }
+
+    /**
+     * Ends a request: the binding is dropped, so a late frame of the stream is not routed anymore.
+     *
+     * @param handler the request's handler.
+     */
+    void end(final JerseyClientHandler handler) {
+        ctx().channel().eventLoop().execute(() -> streams.values()
+                .removeIf(binding -> binding.handler == handler));
+    }
+
+    @Override
+    public void channelRead(final ChannelHandlerContext ctx, final Object msg) throws Exception {
+        if (msg instanceof HttpResponse) {
+            final HttpResponse head = (HttpResponse) msg;
+            final Integer streamId = head.headers().getInt(STREAM_ID_HEADER);
+            final StreamBinding binding = streamId == null ? null : streams.get(streamId);
+            if (binding == null || binding.failed) {
+                // the stream is not bound (anymore): the head carries no flow controlled bytes,
+                // so it is simply dropped
+                return;
+            }
+            binding.handler.onResponseHead(ctx, head);
+            return;
+        }
+        if (msg instanceof Http2StreamContent) {
+            final Http2StreamContent content = (Http2StreamContent) msg;
+            final StreamBinding binding = streams.get(content.streamId());
+            if (binding == null || binding.failed) {
+                content.release();
+                consumeBytes(ctx, content.streamId(), 0);
+                return;
+            }
+            binding.handler.onContent(ctx, content.content());
+            if (!binding.handler.isSurfacedEarly()) {
+                // the buffered delivery waits for the completed response, so the flow control bytes
+                // must be granted immediately as they arrive (the caller is not reading yet)
+                consumeBytes(ctx, content.streamId(), content.content().readableBytes());
+            }
+            return;
+        }
+        if (msg instanceof Http2StreamEnd) {
+            final Http2StreamEnd end = (Http2StreamEnd) msg;
+            final StreamBinding binding = streams.remove(end.streamId());
+            if (binding != null && !binding.failed) {
+                binding.handler.onLastContent(ctx);
+            }
+            return;
+        }
+        if (msg == HTTP2_SETTINGS_RECEIVED) {
+            settingsReceived();
+            return;
+        }
+        if (msg instanceof Http2StreamFailure) {
+            final Http2StreamFailure failure = (Http2StreamFailure) msg;
+            failStream(ctx, failure.streamId(), failure.cause());
+            return;
+        }
+        super.channelRead(ctx, msg);
+    }
+
+    /**
+     * Fails one stream (RST_STREAM, or the GOAWAY invalidation): the request completes
+     * exceptionally instead of waiting for the read timeout.
+     */
+    private void failStream(final ChannelHandlerContext ctx, final int streamId, final Throwable cause) {
+        final StreamBinding binding = streams.remove(streamId);
+        if (binding != null && !binding.failed) {
+            binding.failed = true;
+            binding.handler.fail(cause);
+        } else {
+            // the stream is not bound (anymore): its remaining flow controlled bytes are irrelevant
+            // for a closed stream (the window is settled on the stream close)
+        }
+    }
+
+    @Override
+    public void userEventTriggered(final ChannelHandlerContext ctx, final Object evt) throws Exception {
+        if (evt instanceof io.netty.handler.timeout.IdleStateEvent) {
+            // the whole connection is inactive: every in-flight stream is closed (failing the
+            // requests), as the connection-level read timeout is a property of the connection
+            ctx.close();
+            return;
+        }
+        super.userEventTriggered(ctx, evt);
+    }
+
+    @Override
+    public void channelInactive(final ChannelHandlerContext ctx) throws Exception {
+        // the connection is gone: every in-flight request fails
+        failAll(new java.io.IOException("Stream closed"));
+        super.channelInactive(ctx);
+    }
+
+    @Override
+    public void exceptionCaught(final ChannelHandlerContext ctx, final Throwable cause) throws Exception {
+        // a connection level error fails every in-flight request
+        failAll(cause);
+        super.exceptionCaught(ctx, cause);
+    }
+
+    private void failAll(final Throwable cause) {
+        for (final StreamBinding binding : new HashMap<>(streams).values()) {
+            if (!binding.failed) {
+                binding.failed = true;
+                binding.handler.fail(cause);
+            }
+        }
+        streams.clear();
+    }
+
+    private void consumeBytes(final ChannelHandlerContext ctx, final int streamId, final int bytes) {
+        final Http2Stream stream = connection.stream(streamId);
+        if (stream == null) {
+            return;
+        }
+        try {
+            connection.local().flowController().consumeBytes(stream, bytes);
+            ctx.channel().flush();
+        } catch (final Http2Exception | RuntimeException e) {
+            // the stream may be closed already: the window of a closed stream is settled on its close
+        }
+    }
+}

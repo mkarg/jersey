@@ -19,7 +19,6 @@ package org.glassfish.jersey.netty.connector;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.HttpResponse;
-import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http2.Http2Connection;
 import io.netty.handler.codec.http2.Http2Error;
 import io.netty.handler.codec.http2.Http2EventAdapter;
@@ -130,7 +129,7 @@ final class IncrementalHttp2FrameListener extends Http2EventAdapter {
         }
         if (endOfStream && !state.ended) {
             state.ended = true;
-            ctx.fireChannelRead(LastHttpContent.EMPTY_LAST_CONTENT);
+            ctx.fireChannelRead(new Http2MultiplexHandler.Http2StreamEnd(streamId));
         }
     }
 
@@ -148,21 +147,17 @@ final class IncrementalHttp2FrameListener extends Http2EventAdapter {
                         "Content length exceeded max of %d for stream id %d", maxContentLength, streamId);
             }
             state.receivedBytes += data.readableBytes();
-            // fire every DATA frame as an own content chunk while it arrives
-            ctx.fireChannelRead(new io.netty.handler.codec.http.DefaultHttpContent(data.retainedDuplicate()));
+            // fire every DATA frame as an own content chunk while it arrives, routed to the stream
+            ctx.fireChannelRead(new Http2MultiplexHandler.Http2StreamContent(streamId, data.retainedDuplicate()));
         }
         if (endOfStream && !state.ended) {
             state.ended = true;
-            ctx.fireChannelRead(LastHttpContent.EMPTY_LAST_CONTENT);
+            ctx.fireChannelRead(new Http2MultiplexHandler.Http2StreamEnd(streamId));
         }
-        // the flow control: the data bytes are consumed by the request handler's flow control
-        // callback as the caller reads the entity stream (the decision is made on the channel,
-        // because the caller reads while the stream is delivered exactly when the response is
-        // surfaced early); otherwise, when the caller waits for the completed response, the bytes
-        // are consumed immediately as they arrive. The padding is always consumed immediately: it
-        // is not delivered to the caller, so its consumption cannot be deferred.
-        final boolean deferFlowControl = Boolean.TRUE.equals(ctx.channel().attr(NettyConnector.HTTP2_DEFER_FLOW_CONTROL).get());
-        return deferFlowControl ? padding : data.readableBytes() + padding;
+        // the flow control: the data bytes are consumed by the multiplexing router of the stream
+        // (immediately for the buffered delivery, or by the reader for the early surfacing), so
+        // they are not consumed here; the padding is consumed right away, as it is not delivered
+        return padding;
     }
 
     @Override
@@ -173,10 +168,19 @@ final class IncrementalHttp2FrameListener extends Http2EventAdapter {
         if (state != null && !state.ended) {
             state.ended = true;
             // the server reset the open stream: the request has to fail instead of waiting for the
-            // read timeout (the exception is received by the currently installed request handler)
-            ctx.fireExceptionCaught(streamError(streamId, Http2Error.STREAM_CLOSED,
-                    "The server reset the stream %d (%s)", streamId, errorCode));
+            // read timeout; the failure is routed to the request of this stream
+            ctx.fireChannelRead(new Http2MultiplexHandler.Http2StreamFailure(streamId,
+                    streamError(streamId, Http2Error.STREAM_CLOSED,
+                            "The server reset the stream %d (%s)", streamId, errorCode)));
         }
+    }
+
+    @Override
+    public void onSettingsRead(final ChannelHandlerContext ctx, final io.netty.handler.codec.http2.Http2Settings settings)
+            throws Http2Exception {
+        // the server announced its settings, among them the concurrent stream capacity: the
+        // multiplexing router opens the connection for further streams now
+        ctx.fireChannelRead(Http2MultiplexHandler.HTTP2_SETTINGS_RECEIVED);
     }
 
     @Override
@@ -195,11 +199,13 @@ final class IncrementalHttp2FrameListener extends Http2EventAdapter {
             // response did not even start yet, too
             if (stream.id() > lastStreamId) {
                 // the GOAWAY does not cover this stream anymore: the server will never respond
-                // to it, so the request has to fail now instead of waiting for the read timeout
+                // to it, so the request has to fail now instead of waiting for the read timeout;
+                // the failure is routed to the request of this stream
                 state.ended = true;
-                ctx.fireExceptionCaught(streamError(stream.id(), Http2Error.STREAM_CLOSED,
-                        "The server sent GOAWAY: the stream %d will not be processed anymore"
-                                + " (lastStreamId=%d, errorCode=%d)", stream.id(), lastStreamId, errorCode));
+                ctx.fireChannelRead(new Http2MultiplexHandler.Http2StreamFailure(stream.id(),
+                        streamError(stream.id(), Http2Error.STREAM_CLOSED,
+                                "The server sent GOAWAY: the stream %d will not be processed anymore"
+                                        + " (lastStreamId=%d, errorCode=%d)", stream.id(), lastStreamId, errorCode)));
             } else {
                 // the stream the GOAWAY still covers may complete normally
                 inFlight[0] = true;

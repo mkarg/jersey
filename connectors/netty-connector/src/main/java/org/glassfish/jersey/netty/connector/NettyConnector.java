@@ -134,7 +134,7 @@ class NettyConnector implements Connector {
 
     static final String INACTIVE_POOLED_CONNECTION_HANDLER = "inactive_pooled_connection_handler";
     private static final String PRUNE_INACTIVE_POOL = "prune_inactive_pool";
-    private static final String WRITE_FAILURE_HANDLER = "jersey_write_failure_handler";
+    private static final String HTTP2_ROUTER = "jersey_http2_stream_router";
 
     /**
      * Set on an HTTP/2 channel when the server sent GOAWAY: the connection is draining and must not
@@ -239,13 +239,62 @@ class NettyConnector implements Connector {
             final String key = requestConfiguration
                                 .connectionController()
                                 .getConnectionGroup(jerseyRequest, requestUri, sslConfig.getSNIHostName(), port);
-            ArrayList<Channel> conns;
+            // the HTTP/2 multiplexing shares one connection between many concurrent requests, but
+            // only for the requests that are written as a single head (everything else would
+            // interleave the entity chunks of several streams in the HTTP/1.x-style translation of
+            // the connection handler): the requests with an entity take a connection exclusively
+            final boolean multiplexed = enableHttp2 && !jerseyRequest.hasEntity();
+            final String poolKey = buildPoolKey(key, enableHttp2, requestConfiguration)
+                    + (enableHttp2 && !multiplexed ? ":exclusive" : "");
+            final ArrayList<Channel> conns;
             synchronized (connections) {
-               conns = connections.get(buildPoolKey(key, enableHttp2, requestConfiguration));
-               if (conns == null) {
+               final ArrayList<Channel> existing = connections.get(poolKey);
+               if (existing == null) {
                   conns = new ArrayList<>(0);
-                  connections.put(buildPoolKey(key, enableHttp2, requestConfiguration), conns);
+                  connections.put(poolKey, conns);
+               } else {
+                  conns = existing;
                }
+            }
+
+            // the multiplexed HTTP/2 fast path: the entity-less requests share the pooled HTTP/2
+            // connections, so a channel that still accepts a stream is used as it is (it stays in
+            // the pool for the other concurrent requests), and the request head is written right
+            // within the stream binding
+            if (multiplexed) {
+                final java.util.List<Channel> candidates;
+                synchronized (conns) {
+                    candidates = new java.util.ArrayList<>(conns);
+                }
+                for (final Channel candidate : candidates) {
+                    if (!candidate.isOpen() || Boolean.TRUE.equals(candidate.attr(HTTP2_GOAWAY).get())) {
+                        synchronized (conns) {
+                            conns.remove(candidate);
+                        }
+                        candidate.close();
+                        continue;
+                    }
+                    final Http2MultiplexHandler router = candidate.pipeline().get(Http2MultiplexHandler.class);
+                    if (router == null) {
+                        continue;
+                    }
+                    ensureReadTimeout(candidate, router, requestConfiguration.readTimeout());
+                    final JerseyClientHandler clientHandler = new JerseyClientHandler(jerseyRequest,
+                            responseAvailable, responseDone, redirectUriHistory, this, requestConfiguration, true);
+                    final HttpRequest multiplexedRequest = buildRequestHead(jerseyRequest, requestUri);
+                    final boolean accepted = router.begin(clientHandler, () ->
+                            candidate.writeAndFlush(multiplexedRequest).addListener((io.netty.channel.ChannelFutureListener)
+                                    future -> {
+                                        if (!future.isSuccess()) {
+                                            responseDone.completeExceptionally(future.cause());
+                                        }
+                                    }));
+                    if (accepted) {
+                        multiplexedResponse(clientHandler, responseAvailable, responseDone, router);
+                        return;
+                    }
+                }
+                // no shared channel accepts a stream anymore: a new connection is opened below
             }
 
             Channel chan = null;
@@ -376,9 +425,11 @@ class NettyConnector implements Connector {
                                              p.addLast(new LoggingHandler(LogLevel.INFO));
                                          }
                                          if (ApplicationProtocolNames.HTTP_2.equals(protocol)) {
-                                             p.addLast(createHttp2ConnectionHandler(requestConfiguration,
-                                                     requestUri));
+                                             final Http2Pipeline h2pipeline =
+                                                     createHttp2ConnectionHandler(requestConfiguration, requestUri);
+                                             p.addLast(h2pipeline.connectionHandler);
                                              p.addLast(new ChunkedWriteHandler());
+                                             p.addLast(HTTP2_ROUTER, h2pipeline.router);
                                              http2Negotiated.complete(Boolean.TRUE);
                                          } else {
                                              addHttp1Handlers(p, config, requestConfiguration, expect100ContinueHandler);
@@ -408,8 +459,11 @@ class NettyConnector implements Connector {
 
                      if (enableHttp2) {
                          // the cleartext HTTP/2 (h2c) prior knowledge: the HTTP/2 preface is sent directly
-                         p.addLast(createHttp2ConnectionHandler(requestConfiguration, requestUri));
+                         final Http2Pipeline h2pipeline =
+                                 createHttp2ConnectionHandler(requestConfiguration, requestUri);
+                         p.addLast(h2pipeline.connectionHandler);
                          p.addLast(new ChunkedWriteHandler());
+                         p.addLast(HTTP2_ROUTER, h2pipeline.router);
                          http2Negotiated.complete(Boolean.TRUE);
                      } else {
                          addHttp1Handlers(p, config, requestConfiguration, expect100ContinueHandler);
@@ -459,54 +513,66 @@ class NettyConnector implements Connector {
             }
 
             // read timeout makes sense really as an inactivity timeout
+            JerseyClientHandler clientHandler = new JerseyClientHandler(
+                    jerseyRequest, responseAvailable, responseDone, redirectUriHistory, this, requestConfiguration, isHttp2);
+            final Http2MultiplexHandler http2Router = isHttp2
+                    ? (Http2MultiplexHandler) ch.pipeline().get(HTTP2_ROUTER) : null;
             if (isHttp2) {
-                // the inactivity timer has to see the incoming HTTP/2 frames, including the DATA frames that the
-                // inbound adapter buffers until the END_STREAM: hence the timer is installed before the HTTP/2
-                // connection handler, at the head of the pipeline
-                ch.pipeline().addFirst(READ_TIMEOUT_HANDLER,
-                        new IdleStateHandler(0, 0, requestConfiguration.readTimeout(), TimeUnit.MILLISECONDS));
+                if (multiplexed) {
+                    // the fresh multiplexed connection joins the shared pool right away, so the
+                    // concurrent requests find it and multiplex their streams onto it
+                    synchronized (conns) {
+                        if (!conns.contains(ch)) {
+                            conns.add(ch);
+                        }
+                    }
+                }
+                // the inactivity timer of an HTTP/2 connection is a property of the whole connection:
+                // it is installed once (any stream's traffic resets it), and the first request's
+                // configuration wins
+                ensureReadTimeout(ch, http2Router, requestConfiguration.readTimeout());
+                // the request handler is not installed into the pipeline: the stream router of the
+                // multiplexed connection dispatches the response parts to it (the shared connection
+                // carries many request handlers at once)
+                multiplexedResponse(clientHandler, responseAvailable, responseDone, http2Router);
+                if (!multiplexed) {
+                    // the entity-bearing HTTP/2 request owns its connection exclusively: the connection
+                    // is returned to the exclusive pool once the request completes
+                    responseDone.whenComplete((_r, th) -> {
+                        if (th == null) {
+                            synchronized (conns) {
+                                if (!conns.contains(ch)) {
+                                    conns.add(ch);
+                                }
+                            }
+                        } else {
+                            ch.close();
+                        }
+                    });
+                }
             } else {
                 ch.pipeline().addLast(READ_TIMEOUT_HANDLER,
                         new IdleStateHandler(0, 0, requestConfiguration.readTimeout(), TimeUnit.MILLISECONDS));
-            }
-            JerseyClientHandler clientHandler = new JerseyClientHandler(
-                    jerseyRequest, responseAvailable, responseDone, redirectUriHistory, this, requestConfiguration, isHttp2);
-            ch.pipeline().addLast(REQUEST_HANDLER, clientHandler);
-            if (isHttp2) {
-                // an outbound write failure on the HTTP/2 pipeline (e.g. the stream rejected by the
-                // server after GOAWAY) must fail the request completion, or the invocation would
-                // wait for the read timeout. The handler is installed for the HTTP/2 requests only,
-                // so the HTTP/1.1 write-failure behavior stays as it was.
-                ch.pipeline().addLast(WRITE_FAILURE_HANDLER, new io.netty.channel.ChannelDuplexHandler() {
-                    @Override
-                    public void write(final ChannelHandlerContext ctx, final Object msg,
-                            final io.netty.channel.ChannelPromise promise) throws Exception {
-                        promise.addListener((io.netty.channel.ChannelFutureListener) future -> {
-                            if (!future.isSuccess()) {
-                                responseDone.completeExceptionally(future.cause());
-                            }
-                        });
-                        super.write(ctx, msg, promise);
-                    }
-                });
+                ch.pipeline().addLast(REQUEST_HANDLER, clientHandler);
             }
 
+            if (!isHttp2) {
             responseDone.whenComplete((_r, th) -> {
-               removePipelineHandlers(ch.pipeline(), READ_TIMEOUT_HANDLER, WRITE_FAILURE_HANDLER);
+               ch.pipeline().remove(READ_TIMEOUT_HANDLER);
                ch.pipeline().remove(clientHandler);
 
                if (th == null) {
                   ch.pipeline().addLast(INACTIVE_POOLED_CONNECTION_HANDLER,
                           new IdleStateHandler(0, 0, requestConfiguration.maxPoolIdle.get()));
                   ch.pipeline().addLast(PRUNE_INACTIVE_POOL,
-                          new PruneIdlePool(connections, buildPoolKey(key, enableHttp2, requestConfiguration)));
+                          new PruneIdlePool(connections, poolKey));
                   boolean added = true;
                   synchronized (connections) {
-                     ArrayList<Channel> conns1 = connections.get(buildPoolKey(key, enableHttp2, requestConfiguration));
+                     ArrayList<Channel> conns1 = connections.get(poolKey);
                      if (conns1 == null) {
                         conns1 = new ArrayList<>(1);
                         conns1.add(ch);
-                        connections.put(buildPoolKey(key, enableHttp2, requestConfiguration), conns1);
+                        connections.put(poolKey, conns1);
                      } else {
                         synchronized (conns1) {
                            if ((requestConfiguration.maxPoolSizeTotal.get() == 0
@@ -530,6 +596,7 @@ class NettyConnector implements Connector {
                   responseAvailable.completeExceptionally(th);
                }
             });
+            }
 
             HttpRequest nettyRequest;
             String pathWithQuery = buildPathWithQueryParameters(requestUri);
@@ -654,7 +721,19 @@ class NettyConnector implements Connector {
                     if (expectationsFailed) {
                         ch.pipeline().writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT).sync();
                     }
-                    entityWriter.writeAndFlush(nettyRequest);
+                    if (isHttp2) {
+                        // the request head of the entity-bearing HTTP/2 request: the stream is bound
+                        // to this request within the head write (the connection is exclusive, so the
+                        // entity chunks of this stream cannot interleave with another stream's)
+                        if (!http2Router.begin(clientHandler, () ->
+                                entityWriter.writeAndFlush(nettyRequest))) {
+                            responseDone.completeExceptionally(
+                                    new ProcessingException(LocalizationMessages.HTTP_2_NEGOTIATION_FAILED(null)));
+                            return;
+                        }
+                    } else {
+                        entityWriter.writeAndFlush(nettyRequest);
+                    }
                 }
                 // The wrapper appends the LastHttpContent that terminates the message, so the encoder is
                 // reset and the channel can be reused for the next request.
@@ -664,6 +743,19 @@ class NettyConnector implements Connector {
                     contentLengthSet.await();
                 }
                 entityWriter.flush();
+            } else if (isHttp2) {
+                // the multiplexed request head: the stream is bound to this request within the write
+                if (!http2Router.begin(clientHandler, () ->
+                        ch.writeAndFlush(nettyRequest).addListener((io.netty.channel.ChannelFutureListener) future -> {
+                            if (!future.isSuccess()) {
+                                responseDone.completeExceptionally(future.cause());
+                            }
+                        }))) {
+                    // a fresh connection always accepts the first stream, so this only happens on a
+                    // capacity race: the request aborts instead of hanging
+                    responseDone.completeExceptionally(
+                            new ProcessingException(LocalizationMessages.HTTP_2_NEGOTIATION_FAILED(null)));
+                }
             } else {
                 // Send the HTTP request.
                 ch.writeAndFlush(nettyRequest);
@@ -702,9 +794,21 @@ class NettyConnector implements Connector {
         }
     }
 
-    private static HttpToHttp2ConnectionHandler createHttp2ConnectionHandler(
+    /** The HTTP/2 connection handler together with its stream router. */
+    private static final class Http2Pipeline {
+        private final HttpToHttp2ConnectionHandler connectionHandler;
+        private final Http2MultiplexHandler router;
+
+        Http2Pipeline(final HttpToHttp2ConnectionHandler connectionHandler, final Http2MultiplexHandler router) {
+            this.connectionHandler = connectionHandler;
+            this.router = router;
+        }
+    }
+
+    private static Http2Pipeline createHttp2ConnectionHandler(
             NettyConnectorProvider.Config.RW requestConfiguration, URI requestUri) {
         Http2Connection connection = new DefaultHttp2Connection(false);
+        final Http2MultiplexHandler router = new Http2MultiplexHandler(connection);
         // the HTTP/2 connection handler turns a stream error (e.g. the content limit exceeded in the
         // listener) into RST_STREAM without failing the channel: the Jersey request completion has to be
         // failed explicitly, or the invocation would wait indefinitely (the default READ_TIMEOUT is unbounded)
@@ -736,7 +840,7 @@ class NettyConnector implements Connector {
                 }
             }
         };
-        return new HttpToHttp2ConnectionHandlerBuilder()
+        final HttpToHttp2ConnectionHandler connectionHandler = new HttpToHttp2ConnectionHandlerBuilder()
                 .connection(connection)
                 .frameListener(listener)
                 // the server push is not supported: the response routing is per-connection, not per-stream,
@@ -744,6 +848,7 @@ class NettyConnector implements Connector {
                 .initialSettings(new Http2Settings().pushEnabled(false))
                 .httpScheme("https".equals(requestUri.getScheme()) ? HttpScheme.HTTPS : HttpScheme.HTTP)
                 .build();
+        return new Http2Pipeline(connectionHandler, router);
     }
 
     /**
@@ -759,6 +864,51 @@ class NettyConnector implements Connector {
     }
 
     /**
+     * Builds the HTTP/1.x-style request head (the HTTP/2 connection handler translates it into the
+     * HEADERS frame): used by the multiplexed fast path, where the head is built before a channel
+     * is chosen, as it is written within the stream binding.
+     */
+    private static HttpRequest buildRequestHead(final ClientRequest jerseyRequest, final URI requestUri) {
+        final HttpRequest nettyRequest = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1,
+                HttpMethod.valueOf(jerseyRequest.getMethod()), buildPathWithQueryParameters(requestUri));
+        setHeaders(jerseyRequest, nettyRequest.headers(), false);
+        setHostHeader(jerseyRequest, nettyRequest);
+        return nettyRequest;
+    }
+
+    /**
+     * Installs the channel level read-timeout handler of a multiplexed HTTP/2 connection: it is a
+     * property of the whole connection (any stream's traffic resets the inactivity timer), so it
+     * is installed once, with the first request's configuration.
+     */
+    private static void ensureReadTimeout(final Channel channel, final Http2MultiplexHandler router,
+            final int readTimeoutMillis) {
+        router.readTimeout(readTimeoutMillis);
+        if (channel.pipeline().get(READ_TIMEOUT_HANDLER) == null && readTimeoutMillis > 0) {
+            channel.pipeline().addFirst(READ_TIMEOUT_HANDLER,
+                    new IdleStateHandler(0, 0, readTimeoutMillis, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    /**
+     * Wires the completion of a multiplexed request: the stream binding is dropped, and a failure
+     * aborts the invocation (the shared connection itself is not torn down: the other streams of
+     * the connection are not affected by one stream's fate).
+     */
+    private static void multiplexedResponse(final JerseyClientHandler clientHandler,
+            final CompletableFuture<ClientResponse> responseAvailable,
+            final CompletableFuture<?> responseDone, final Http2MultiplexHandler router) {
+        responseDone.whenComplete((_r, th) -> {
+            router.end(clientHandler);
+            if (th != null) {
+                // if responseAvailable has been completed, no-op: jersey will encounter IOException
+                // while reading response body; if responseAvailable has not been completed, abort
+                responseAvailable.completeExceptionally(th);
+            }
+        });
+    }
+
+    /**
      * The connection pool has to be partitioned by the effective HTTP/2 settings of the request, because the
      * protocol and the content aggregation limit are fixed when the connection is established, so a request
      * with different settings must not reuse a connection negotiated for the previous settings.
@@ -768,7 +918,7 @@ class NettyConnector implements Connector {
         return (enableHttp2 ? "|http2:" + requestConfiguration.maxHttp2ContentLength.get() : "") + connectionGroup;
     }
 
-    private String buildPathWithQueryParameters(URI requestUri) {
+    private static String buildPathWithQueryParameters(URI requestUri) {
         if (requestUri.getRawQuery() != null) {
             return String.format("%s?%s", requestUri.getRawPath(), requestUri.getRawQuery());
         } else {

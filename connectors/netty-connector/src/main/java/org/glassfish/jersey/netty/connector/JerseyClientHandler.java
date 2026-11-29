@@ -268,7 +268,44 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
             return;
         }
         if (msg instanceof HttpResponse) {
-            final HttpResponse response = (HttpResponse) msg;
+            onResponseHead(ctx, (HttpResponse) msg);
+        }
+        if (msg instanceof HttpContent) {
+            onContent(ctx, (HttpContent) msg);
+        }
+    }
+
+    /**
+     * Whether this request's response is surfaced to the caller as soon as its head is known (the
+     * HTTP/2 early response surfacing; over HTTP/1.1 this is always {@code false}, as the handler
+     * itself is notified per channelReadComplete there). The multiplexing router asks for this to
+     * decide the flow control of the stream's content chunks.
+     *
+     * @return whether the response is surfaced early.
+     */
+    /* package */ boolean isSurfacedEarly() {
+        return http2 && jerseyResponse != null && responseAvailable.isDone() && !responseAvailable.isCompletedExceptionally();
+    }
+
+    /**
+     * Fails the request, e.g. because its stream was reset or invalidated by a GOAWAY: the
+     * invocation must not wait for the read timeout, as the server will never respond.
+     *
+     * @param cause the failure.
+     */
+    /* package */ void fail(final Throwable cause) {
+        responseDone.completeExceptionally(cause);
+    }
+
+    /**
+     * The response head of this request arrived. Over HTTP/1.1 this is called by
+     * {@link #channelRead0}; over the multiplexed HTTP/2 it is called by the stream router.
+     *
+     * @param ctx the channel context (shared by all the streams of the connection).
+     * @param response the translated response head.
+     */
+    /* package */ void onResponseHead(final ChannelHandlerContext ctx, final HttpResponse response) {
+        {
             final int statusCode = response.status().code();
             if (statusCode >= 100 && statusCode < 200 && statusCode != 101) {
                 // an informational response (e.g. 100 Continue or 103 Early Hints) only precedes the final
@@ -317,13 +354,13 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
             if (http2) {
                 final boolean surfacedEarly = !isFollowedRedirectStatus(statusCode)
                         && Boolean.TRUE.equals(requestConfiguration.http2EarlyResponse.get());
-                // the surfacing decision doubles as the flow control decision: the caller reads the
-                // entity stream while it is delivered exactly when the response is surfaced early, so
-                // the HTTP/2 window updates may be deferred until the reader consumed the bytes
-                // (backpressure); otherwise the caller waits for the completed response, so the
-                // window updates must be granted immediately as the bytes arrive
-                ctx.channel().attr(NettyConnector.HTTP2_DEFER_FLOW_CONTROL).set(surfacedEarly);
                 if (surfacedEarly) {
+                    // the surfacing decision doubles as the flow control decision: the caller reads
+                    // the entity stream while it is delivered exactly when the response is surfaced
+                    // early, so the HTTP/2 window updates may be deferred until the reader consumed
+                    // the bytes (backpressure); otherwise the caller waits for the completed
+                    // response, so the window updates must be granted immediately as the bytes
+                    // arrive (the multiplexing router decides that per stream)
                     attachFlowControlCallback(ctx, response, nis);
                     // the HTTP/2 translation is incremental: the response body is published into the
                     // entity stream while it arrives, so the response is surfaced to the caller as
@@ -338,15 +375,58 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
                 }
             }
         }
-        if (msg instanceof HttpContent) {
+    }
 
+    /**
+     * One content chunk of this request's response arrived. Over HTTP/1.1 this is called by
+     * {@link #channelRead0}; over the multiplexed HTTP/2 it is called by the stream router (the
+     * buffer is already retained for the entity stream).
+     *
+     * @param ctx the channel context (shared by all the streams of the connection).
+     * @param content the content chunk buffer, its ownership is transferred.
+     */
+    /* package */ void onContent(final ChannelHandlerContext ctx, final ByteBuf content) {
+        {
+            if (awaitingFinalResponse) {
+                // the content terminator of the informational response (a 1xx response carries an empty
+                // LastHttpContent in the HTTP/1.1 decoding) must not complete the request either
+                content.release();
+                return;
+            }
+
+            if (content.isReadable()) {
+                if (nis == null) {
+                    nis = new NettyInputStream();
+                }
+                nis.publish(content);
+            } else {
+                content.release();
+            }
+        }
+    }
+
+    /**
+     * The end of this request's response arrived (the END_STREAM over HTTP/2, or the
+     * LastHttpContent over HTTP/1.1).
+     *
+     * @param ctx the channel context (shared by all the streams of the connection).
+     */
+    /* package */ void onLastContent(final ChannelHandlerContext ctx) {
+        responseDone.complete(null);
+        notifyResponse(ctx);
+    }
+
+    /**
+     * One content chunk arrived through the HTTP/1.1 pipeline (the buffer ownership stays with the
+     * pipeline, so it is retained here).
+     */
+    private void onContent(final ChannelHandlerContext ctx, final HttpContent httpContent) {
+        {
             if (awaitingFinalResponse) {
                 // the content terminator of the informational response (a 1xx response carries an empty
                 // LastHttpContent in the HTTP/1.1 decoding) must not complete the request either
                 return;
             }
-
-            HttpContent httpContent = (HttpContent) msg;
 
             ByteBuf content = httpContent.content();
 
@@ -358,7 +438,7 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
                 nis.publish(content);
             }
 
-            if (msg instanceof LastHttpContent) {
+            if (httpContent instanceof LastHttpContent) {
                 responseDone.complete(null);
                 notifyResponse(ctx);
             }

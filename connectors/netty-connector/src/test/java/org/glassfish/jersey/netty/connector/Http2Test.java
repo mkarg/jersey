@@ -163,6 +163,7 @@ public class Http2Test {
             final boolean isRedirect = String.valueOf(headers.path()).contains("/redirect");
             final boolean isLarge = String.valueOf(headers.path()).contains("/large");
             final boolean isSse = String.valueOf(headers.path()).contains("/sse");
+            final boolean isQueryEcho = String.valueOf(headers.path()).contains("/echo-query");
 
             if (isInformational) {
                 // the final response is preceded by an informational (103 Early Hints) response
@@ -232,6 +233,12 @@ public class Http2Test {
                     }, 500L * (i + 1), TimeUnit.MILLISECONDS);
                 }
                 scheduler.shutdown();
+            } else if (isQueryEcho) {
+                // the raw path (including the query) is echoed as the body (the response head is
+                // already written above), so every request's response is uniquely attributable when
+                // many streams interleave
+                ctx.write(new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(
+                        String.valueOf(headers.path()).substring(1).getBytes(StandardCharsets.UTF_8)), true));
             } else if (isSse) {
                 // a server-sent-event-like stream: the response head is already written above
                 // (with the plain content type), the first chunk is delivered immediately,
@@ -414,6 +421,42 @@ public class Http2Test {
             assertTrue(e.getMessage() != null && e.getMessage().contains("GOAWAY"),
                     "the request must fail because of the GOAWAY, but failed with: " + e.getMessage());
         }
+    }
+
+    /**
+     * The HTTP/2 multiplexing: many concurrent requests share one connection as concurrent streams
+     * (instead of one connection per request), and every response is routed to its own request
+     * (the unique query echo proves no response is delivered to the wrong request).
+     */
+    @Test
+    public void testConcurrentRequestsMultiplexOneConnection() throws Exception {
+        try (Client client = http2Client()) {
+            // the warmup settles the server's settings (the stream capacity), so the concurrent
+            // requests below all find the one shared connection
+            try (Response warmup = client.target("http://localhost:" + port + "/echo-query?warmup=1")
+                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                assertEquals(200, warmup.getStatus());
+            }
+            final int count = 50;
+            final java.util.List<java.util.concurrent.CompletableFuture<Void>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                final int index = i;
+                futures.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    try (Response response = client
+                            .target("http://localhost:" + port + "/echo-query?i=" + index)
+                            .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                        assertEquals(200, response.getStatus());
+                        // the response of THIS request must carry THIS request's query
+                        assertEquals("echo-query?i=" + index, response.readEntity(String.class));
+                    }
+                }));
+            }
+            for (final java.util.concurrent.CompletableFuture<Void> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+        }
+        // all the concurrent requests were multiplexed over the one shared connection
+        assertEquals(1, acceptedConnections.get());
     }
 
     /**
