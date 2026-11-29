@@ -852,15 +852,18 @@ class NettyConnector implements Connector {
     }
 
     /**
-     * Forwards a local HTTP/2 stream error (e.g. the content limit exceeded in the inbound listener) to
-     * the request completion: the error is fired through the pipeline, so the currently installed
-     * {@link JerseyClientHandler} receives it via its exceptionCaught and fails its own responseDone.
-     * This connector runs exactly one in-flight request per connection, so the installed handler is
-     * always the right recipient; if no request is in flight (the channel is pooled between the
-     * requests), the error reaches the pipeline tail and is logged by Netty.
+     * Forwards a local HTTP/2 error to the request completion: a stream-scoped error (e.g. the
+     * content limit exceeded in the inbound listener) is routed to the request of exactly that
+     * stream (the multiplexed connection carries many requests at once, and one stream's fate must
+     * not fail the others); a connection-scoped error is fired through the pipeline, so it fails
+     * every in-flight request of the connection.
      */
     private static void forwardStreamError(final ChannelHandlerContext ctx, Http2Exception e) {
-        ctx.fireExceptionCaught(e);
+        if (Http2Exception.isStreamError(e)) {
+            ctx.fireChannelRead(new Http2MultiplexHandler.Http2StreamFailure(Http2Exception.streamId(e), e));
+        } else {
+            ctx.fireExceptionCaught(e);
+        }
     }
 
     /**

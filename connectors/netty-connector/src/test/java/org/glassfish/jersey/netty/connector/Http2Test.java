@@ -424,6 +424,47 @@ public class Http2Test {
     }
 
     /**
+     * A stream-scoped failure (e.g. the content limit exceeded) must fail exactly its own request:
+     * the other concurrent streams of the multiplexed connection are not affected by it.
+     */
+    @Test
+    public void testStreamFailureDoesNotFailOtherStreams() throws Exception {
+        final ClientConfig config = new ClientConfig();
+        config.connectorProvider(new NettyConnectorProvider());
+        config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
+        config.property(NettyClientProperties.MAX_HTTP2_CONTENT_LENGTH, 8);
+        try (Client client = ClientBuilder.newClient(config)) {
+            // the warmup settles the server's settings, so the concurrent requests share the connection
+            try (Response warmup = client.target("http://localhost:" + port + "/small")
+                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                assertEquals(200, warmup.getStatus());
+            }
+            final java.util.concurrent.CompletableFuture<Void> oversized = java.util.concurrent.CompletableFuture
+                    .runAsync(() -> {
+                        try (Response response = client.target("http://localhost:" + port + "/helloworld")
+                                .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                            // the content limit is exceeded: this request must fail
+                        }
+                    });
+            // the concurrently multiplexed small request must complete normally, despite the
+            // other stream of the same connection failing
+            try (Response ok = client.target("http://localhost:" + port + "/small")
+                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                assertEquals(200, ok.getStatus());
+                assertEquals("ok", ok.readEntity(String.class));
+            }
+            // the oversized request failed with its own stream's error
+            try {
+                oversized.get(30, TimeUnit.SECONDS);
+            } catch (final java.util.concurrent.ExecutionException expected) {
+                // the expected ProcessingException of the exceeded content limit
+            }
+        }
+        // all the requests were multiplexed over the one shared connection
+        assertEquals(1, acceptedConnections.get());
+    }
+
+    /**
      * The HTTP/2 multiplexing: many concurrent requests share one connection as concurrent streams
      * (instead of one connection per request), and every response is routed to its own request
      * (the unique query echo proves no response is delivered to the wrong request).

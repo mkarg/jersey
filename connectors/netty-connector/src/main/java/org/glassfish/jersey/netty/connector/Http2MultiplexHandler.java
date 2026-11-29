@@ -203,6 +203,17 @@ final class Http2MultiplexHandler extends ChannelDuplexHandler {
      *         must open another connection).
      */
     boolean begin(final JerseyClientHandler handler, final Runnable requestHeadWrite) {
+        if (remainingCapacity() <= 0 && !settingsReceived.get()) {
+            // the server's settings (the stream capacity) have not arrived yet, while this
+            // connection already carries a stream: the settings travel on the very first exchange,
+            // so the request waits briefly for them instead of opening another connection
+            try {
+                settingsLatch.await(1, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
         if (remainingCapacity() <= 0) {
             return false;
         }

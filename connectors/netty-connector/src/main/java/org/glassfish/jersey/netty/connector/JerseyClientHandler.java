@@ -229,7 +229,13 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
                       } else {
                           ClientRequest newReq = new ClientRequest(jerseyRequest);
                           newReq.setUri(newUri);
-                          ctx.close();
+                          if (!http2) {
+                              // over HTTP/1.1 the followed request gets its own connection, so the
+                              // current one is not needed anymore; over HTTP/2 the connection is
+                              // multiplexed and shared with the other in-flight requests, so it must
+                              // not be closed (the redirect stream is fully received anyway)
+                              ctx.close();
+                          }
                           if (redirectController.prepareRedirect(newReq, cr)) {
                               final NettyConnector newConnector =
                                       new NettyConnector(newReq.getClient(), connector.clientConfiguration);
