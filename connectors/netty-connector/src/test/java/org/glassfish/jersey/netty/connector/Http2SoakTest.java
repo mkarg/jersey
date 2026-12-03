@@ -1,0 +1,230 @@
+/*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Eclipse Public License v 2.0, which is available at
+ * http://www.eclipse.org/legal/epl-2.0.
+ *
+ * This Source Code may also be made available under the following Secondary
+ * Licenses when the conditions for such availability set forth in the
+ * Eclipse Public License v 2.0 are satisfied: GNU General Public License,
+ * version 2 with the GNU Classpath Exception, which is available at
+ * https://www.gnu.org/software/classpath/license.html.
+ *
+ * SPDX-License-Identifier: EPL-2.0 OR GPL-2.0 WITH Classpath-exception-2.0
+ */
+package org.glassfish.jersey.netty.connector;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.glassfish.jersey.client.ClientConfig;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
+import io.netty.handler.codec.http2.DefaultHttp2Headers;
+import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
+import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
+import io.netty.handler.codec.http2.Http2Headers;
+import io.netty.handler.codec.http2.Http2HeadersFrame;
+import io.netty.handler.codec.http2.Http2MultiplexHandler;
+import io.netty.util.AttributeKey;
+import jakarta.ws.rs.client.Client;
+import jakarta.ws.rs.client.ClientBuilder;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
+
+/**
+ * The soak of the HTTP/2 connector: sustained mixed load over one shared client — multiplexed
+ * bursts of concurrent requests, abandoned large responses (the flow control credit under load),
+ * and redirects — for the configured duration, watching the throughput, the error count and the
+ * accepted connection count (a leak would grow the latter). It runs only when the duration is
+ * configured: {@code mvn test -Dtest=Http2SoakTest -DargLine="-Dsoak.minutes=45"}.
+ */
+public class Http2SoakTest {
+
+    /** The server port, so the stream handler can compose the redirect location. */
+    private static final AttributeKey<Integer> SERVER_PORT = AttributeKey.valueOf("soakServerPort");
+
+    private NioEventLoopGroup serverGroup;
+    private Channel serverChannel;
+    private int port;
+    private final AtomicInteger acceptedConnections = new AtomicInteger();
+
+    @BeforeEach
+    public void startServer() throws Exception {
+        serverGroup = new NioEventLoopGroup(1);
+        final ServerBootstrap b = new ServerBootstrap();
+        b.group(serverGroup)
+         .channel(NioServerSocketChannel.class)
+         .childHandler(new ChannelInitializer<SocketChannel>() {
+             @Override
+             protected void initChannel(final SocketChannel ch) {
+                 acceptedConnections.incrementAndGet();
+                 ch.attr(SERVER_PORT).set(port);
+                 ch.pipeline().addLast(
+                         Http2FrameCodecBuilder.forServer().build(),
+                         new Http2MultiplexHandler(new SoakServerStreamHandler()));
+             }
+         });
+        serverChannel = b.bind(0).sync().channel();
+        port = ((InetSocketAddress) serverChannel.localAddress()).getPort();
+    }
+
+    @AfterEach
+    public void stopServer() {
+        if (serverChannel != null) {
+            serverChannel.close();
+        }
+        serverGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+    }
+
+    /**
+     * The sustained mixed load: every iteration multiplexes a burst of fifty concurrent requests
+     * over the shared connections, abandons a large response after a few bytes (the flow control
+     * credit has to keep the shared window free for the next burst), and follows a redirect
+     * (the followed connector must not leak). A connection leak or an error fails the soak.
+     */
+    @Test
+    public void testSoak() throws Exception {
+        final int minutes = Integer.getInteger("soak.minutes", 0);
+        Assumptions.assumeTrue(minutes > 0, "the soak runs only when -Dsoak.minutes=N is configured");
+
+        final ClientConfig config = new ClientConfig();
+        config.connectorProvider(new NettyConnectorProvider());
+        config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
+        final ExecutorService loadPool = Executors.newFixedThreadPool(50);
+        long requests = 0;
+        long errors = 0;
+        int iterations = 0;
+        final long start = System.nanoTime();
+        try (Client client = ClientBuilder.newClient(config)) {
+            final long end = System.currentTimeMillis() + minutes * 60_000L;
+            while (System.currentTimeMillis() < end) {
+                // the multiplexed burst: fifty concurrent requests over the shared connections
+                final List<CompletableFuture<Response>> burst = new ArrayList<>(50);
+                for (int i = 0; i < 50; i++) {
+                    burst.add(CompletableFuture.supplyAsync(() -> client
+                            .target("http://localhost:" + port + "/small")
+                            .request(MediaType.TEXT_PLAIN_TYPE).get(), loadPool));
+                }
+                for (final CompletableFuture<Response> future : burst) {
+                    requests++;
+                    try (Response response = future.get(20, TimeUnit.SECONDS)) {
+                        if (response.getStatus() != 200
+                                || !"ok".equals(response.readEntity(String.class))) {
+                            errors++;
+                        }
+                    } catch (final Exception e) {
+                        errors++;
+                    }
+                }
+                // the abandoned large response: a few bytes are read and the close discards the
+                // rest — the next burst's throughput proves the flow control window recovers
+                requests++;
+                try (Response large = client.target("http://localhost:" + port + "/large")
+                        .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                    final InputStream entity = large.readEntity(InputStream.class);
+                    entity.read();
+                    entity.read();
+                    entity.read();
+                } catch (final Exception e) {
+                    errors++;
+                }
+                // the redirect: the followed request's connector must close with its response
+                requests++;
+                try (Response redirected = client.target("http://localhost:" + port + "/redirect")
+                        .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                    if (redirected.getStatus() != 200
+                            || !"ok".equals(redirected.readEntity(String.class))) {
+                        errors++;
+                    }
+                } catch (final Exception e) {
+                    errors++;
+                }
+                iterations++;
+            }
+        } finally {
+            loadPool.shutdownNow();
+        }
+        final double seconds = (System.nanoTime() - start) / 1_000_000_000d;
+        System.out.printf("SOAK RESULT: %d iterations, %d requests, %d errors, %d connections accepted,"
+                        + " %.0f requests/s%n",
+                iterations, requests, errors, acceptedConnections.get(), requests / seconds);
+        assertEquals(0, errors, "the soak had errors");
+        assertTrue(acceptedConnections.get() <= 10,
+                "the soak leaked connections: " + acceptedConnections.get() + " accepted");
+    }
+
+    /** A minimal HTTP/2 server stream handler for the soak scenarios. */
+    @io.netty.channel.ChannelHandler.Sharable
+    private static final class SoakServerStreamHandler extends SimpleChannelInboundHandler<Object> {
+
+        @Override
+        protected void channelRead0(final ChannelHandlerContext ctx, final Object msg) {
+            if (!(msg instanceof Http2HeadersFrame)) {
+                return;
+            }
+            final Http2HeadersFrame headersFrame = (Http2HeadersFrame) msg;
+            if (!headersFrame.isEndStream()) {
+                return;
+            }
+            final Http2Headers headers = headersFrame.headers();
+            final String path = String.valueOf(headers.path());
+            final Http2Headers response = new DefaultHttp2Headers().status("200");
+            if (path.contains("/redirect")) {
+                response.status("302")
+                        .set("location", "http://localhost:" + ctx.channel().parent().attr(SERVER_PORT).get()
+                                + "/small");
+                ctx.writeAndFlush(new DefaultHttp2HeadersFrame(response, true));
+                return;
+            }
+            if (path.contains("/large")) {
+                // a multi-MB response, streamed in chunks (the flow control)
+                final int total = 5 * 1024 * 1024;
+                final byte[] chunk = new byte[16 * 1024];
+                java.util.Arrays.fill(chunk, (byte) 'a');
+                ctx.write(new DefaultHttp2HeadersFrame(response, false));
+                int written = 0;
+                while (written < total) {
+                    final int remaining = total - written;
+                    final boolean end = remaining <= chunk.length;
+                    final int length = Math.min(remaining, chunk.length);
+                    final ByteBuf content = Unpooled.wrappedBuffer(chunk, 0, length);
+                    ctx.write(new DefaultHttp2DataFrame(content, end));
+                    written += length;
+                }
+                ctx.flush();
+                return;
+            }
+            // the plain small response
+            ctx.writeAndFlush(new DefaultHttp2HeadersFrame(response, false));
+            ctx.writeAndFlush(new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(
+                    "ok".getBytes(StandardCharsets.UTF_8)), true));
+        }
+    }
+}

@@ -1,0 +1,57 @@
+#
+# Copyright (c) 2026 Contributors to the Eclipse Foundation.
+#
+# This program and the accompanying materials are made available under the
+# terms of the Eclipse Public License v. 2.0, which is available at
+# http://www.eclipse.org/legal/epl-2.0,
+# or the Eclipse Distribution License v. 1.0 which is available at
+# https://www.eclipse.org/org/documents/edl-v10.php.
+#
+# SPDX-License-Identifier: EPL-2.0 OR BSD-3-Clause
+#
+
+name: "Soak"
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "The soak duration in minutes"
+        required: false
+        default: "45"
+        type: string
+
+env:
+  JAVA_VERSION: '21'
+  JAVA_DISTRO: 'temurin'
+  MAVEN_VERSION: '3.9.16'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  soak:
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4.1.0
+        with:
+          distribution: ${{ env.JAVA_DISTRO }}
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+      - name: Set up Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/maven"
+          curl -sSfL https://archive.apache.org/dist/maven/maven-3/${{ env.MAVEN_VERSION }}/binaries/apache-maven-${{ env.MAVEN_VERSION }}-bin.tar.gz \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/maven"
+          echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
+      - name: Soak the Netty connector
+        run: |
+          mvn -B -f connectors/netty-connector test -Dlicense.skip=true -Dtest='Http2SoakTest' \
+            -DargLine="-Dsoak.minutes=${{ inputs.minutes }}"
+      - name: Soak summary
+        if: always()
+        run: 'grep -h "SOAK RESULT" connectors/netty-connector/target/surefire-reports/*-output.txt || true'
