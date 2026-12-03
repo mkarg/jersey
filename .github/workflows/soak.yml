@@ -63,7 +63,7 @@ jobs:
              {
                echo "===== $(date -u +%FT%TZ) ====="
                for PID in $(jps -q 2>/dev/null); do
-                 jstack "$PID" 2>&1
+                 timeout 15 jstack "$PID" 2>&1
                done
              } >> /tmp/soak-stacks.log
            done) &

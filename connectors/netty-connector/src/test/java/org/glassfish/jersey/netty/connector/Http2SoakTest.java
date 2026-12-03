@@ -138,6 +138,7 @@ public class Http2SoakTest {
         final java.util.concurrent.atomic.AtomicBoolean running =
                 new java.util.concurrent.atomic.AtomicBoolean(true);
         final Thread watchdog = new Thread(() -> {
+            int tick = 0;
             while (running.get()) {
                 try {
                     TimeUnit.SECONDS.sleep(30);
@@ -146,6 +147,19 @@ public class Http2SoakTest {
                 }
                 System.out.printf("SOAK PROGRESS: iteration %d, phase %d (%s)%n",
                         iterationsDone.get(), phase.get(), PHASES[Math.max(0, phase.get())]);
+                // every second print, the stack of the main thread: a stalled scenario shows
+                // exactly the frame it is stuck in (e.g. an unbounded entity read)
+                if (++tick % 2 == 0) {
+                    System.out.println("SOAK MAIN THREAD:");
+                    for (final java.util.Map.Entry<Thread, StackTraceElement[]> entry
+                            : Thread.getAllStackTraces().entrySet()) {
+                        if ("main".equals(entry.getKey().getName())) {
+                            for (final StackTraceElement frame : entry.getValue()) {
+                                System.out.println("    at " + frame);
+                            }
+                        }
+                    }
+                }
             }
         });
         watchdog.setDaemon(true);
