@@ -20,6 +20,11 @@ on:
         required: false
         default: "45"
         type: string
+      scenarios:
+        description: "The comma separated subset of scenarios (burst,large,redirect)"
+        required: false
+        default: ""
+        type: string
   push:
     paths:
       - ".github/workflows/soak.yml"
@@ -55,6 +60,7 @@ jobs:
       - name: Soak the Netty connector
         env:
           SOAK_MINUTES: ${{ inputs.minutes || '5' }}
+          SOAK_SCENARIOS: ${{ inputs.scenarios || '' }}
         run: |
           # the thread dump monitor: a dump of every JVM every thirty seconds, so a stalled
           # scenario shows exactly where its threads are stuck (jps lists the surefire fork)

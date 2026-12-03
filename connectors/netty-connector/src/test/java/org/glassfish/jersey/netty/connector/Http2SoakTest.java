@@ -118,6 +118,12 @@ public class Http2SoakTest {
         final int minutes = configured != null ? Integer.parseInt(configured)
                 : Integer.getInteger("soak.minutes", 0);
         Assumptions.assumeTrue(minutes > 0, "the soak runs only when SOAK_MINUTES=N or -Dsoak.minutes=N is set");
+        // the scenario gate for the bisection of a stall: comma separated subset of
+        // "burst,large,redirect" (empty runs all)
+        final String scenarios = System.getenv().getOrDefault("SOAK_SCENARIOS", "");
+        final boolean runBurst = scenarios.isEmpty() || scenarios.contains("burst");
+        final boolean runLarge = scenarios.isEmpty() || scenarios.contains("large");
+        final boolean runRedirect = scenarios.isEmpty() || scenarios.contains("redirect");
         // surefire runs the test on a worker thread, not on main: the watchdog prints this
         // thread's stack, so a stall shows exactly the frame it is stuck in
         final Thread testThread = Thread.currentThread();
@@ -180,6 +186,7 @@ public class Http2SoakTest {
             final long end = System.currentTimeMillis() + minutes * 60_000L;
             while (System.currentTimeMillis() < end) {
                 // the multiplexed burst: fifty concurrent requests over the shared connections
+                if (runBurst) {
                 phase.set(0);
                 final List<CompletableFuture<Response>> burst = new ArrayList<>(50);
                 for (int i = 0; i < 50; i++) {
@@ -199,8 +206,10 @@ public class Http2SoakTest {
                         burstErrors++;
                     }
                 }
+                }
                 // the abandoned large response: a few bytes are read and the close discards the
                 // rest — the next burst's throughput proves the flow control window recovers
+                if (runLarge) {
                 phase.set(1);
                 requests++;
                 try {
@@ -224,7 +233,9 @@ public class Http2SoakTest {
                     System.out.printf("SOAK STALL (large): %s%n", e);
                     largeErrors++;
                 }
+                }
                 // the redirect: the followed request's connector must close with its response
+                if (runRedirect) {
                 phase.set(2);
                 requests++;
                 try (Response redirected = CompletableFuture.supplyAsync(() -> client
@@ -239,7 +250,8 @@ public class Http2SoakTest {
                     System.out.printf("SOAK STALL (redirect): %s%n", e);
                     redirectErrors++;
                 }
-                iterationsDone.incrementAndGet();
+                }
+                System.out.printf("SOAK ITERATION %d DONE%n", iterationsDone.incrementAndGet());
             }
         } finally {
             running.set(false);
