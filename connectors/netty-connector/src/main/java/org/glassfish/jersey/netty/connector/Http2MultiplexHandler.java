@@ -31,6 +31,7 @@ import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http2.Http2Connection;
 import io.netty.handler.codec.http2.Http2Exception;
+import io.netty.handler.codec.http2.HttpToHttp2ConnectionHandler;
 import io.netty.handler.codec.http2.Http2HeadersFrame;
 import io.netty.handler.codec.http2.Http2Stream;
 import io.netty.util.concurrent.Future;
@@ -357,6 +358,37 @@ final class Http2MultiplexHandler extends ChannelDuplexHandler {
             return;
         }
         super.channelRead(ctx, msg);
+    }
+
+    /**
+     * Cancels one stream: the caller abandoned its response before the end arrived, so the
+     * server is told (RST_STREAM, CANCEL) to stop the delivery of the remaining body. Without
+     * the reset, the server keeps its send queue of the remaining body and drains it through
+     * the connection window share by share - with many abandoned streams on one connection,
+     * the fair share of a single stream never reaches the window update threshold of its own
+     * window, so the connection stalls (the requests of the other streams wait forever).
+     */
+    void cancelStream(final int streamId) {
+        ctx().channel().eventLoop().execute(() -> {
+            final StreamBinding binding = streams.remove(streamId);
+            if (binding != null) {
+                cancelInactivityTimeout(binding);
+                if (!binding.failed) {
+                    binding.failed = true;
+                    binding.handler.fail(new java.io.IOException("The response was abandoned before its end"));
+                }
+            }
+            final HttpToHttp2ConnectionHandler connectionHandler =
+                    (HttpToHttp2ConnectionHandler) ctx().pipeline().get(HttpToHttp2ConnectionHandler.class);
+            try {
+                connectionHandler.encoder().writeRstStream(ctx(), streamId,
+                        io.netty.handler.codec.http2.Http2Error.CANCEL.code(), ctx().channel().newPromise());
+                ctx().channel().flush();
+            } catch (final Http2Exception | RuntimeException e) {
+                // the stream may be closed already (its end raced the abandon): nothing to cancel
+            }
+            closeIfDrained(ctx());
+        });
     }
 
     /**

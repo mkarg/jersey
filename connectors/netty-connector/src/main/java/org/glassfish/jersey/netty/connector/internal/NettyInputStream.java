@@ -57,6 +57,9 @@ public class NettyInputStream extends InputStream {
     private boolean reading;
 
     private ConsumedCallback consumedCallback;
+
+    /** Signals that the stream was abandoned before its end (close without the full body). */
+    private Runnable abandonedCallback;
     /** The size of {@link #current} when it was taken from the queue. */
     private int currentSize;
     /** The number of bytes of {@link #current} already reported as consumed. */
@@ -75,6 +78,17 @@ public class NettyInputStream extends InputStream {
      */
     public void setConsumedCallback(ConsumedCallback consumedCallback) {
         this.consumedCallback = consumedCallback;
+    }
+
+    /**
+     * Sets the callback that is run when the stream is abandoned (the stream is closed before
+     * its end arrived). The callback must cancel the HTTP/2 stream, so the server stops the
+     * delivery of the remaining body instead of streaming it into a dead end.
+     *
+     * @param abandonedCallback the callback, or {@code null}.
+     */
+    public void setAbandonedCallback(Runnable abandonedCallback) {
+        this.abandonedCallback = abandonedCallback;
     }
 
     @Override
@@ -126,9 +140,20 @@ public class NettyInputStream extends InputStream {
         // multiplexed HTTP/2 would never be updated for them
         reportConsumed(current == null || buffer == null ? 0 : currentSize - buffer.remaining() - reportedForCurrent);
 
+        // the stream is abandoned while it is still open (its end has not arrived): the server
+        // must be told to stop the delivery, otherwise it streams the whole remaining body into
+        // its send queue, and the flow control grants for it never catch up (the fair share of
+        // one stream among many never reaches the window update threshold) - a stall of the whole
+        // connection
+        final boolean abandoned = !end && abandonedCallback != null;
+
         releaseByteBuf();
 
         cleanup(true);
+
+        if (abandoned) {
+            abandonedCallback.run();
+        }
     }
 
     private void releaseByteBuf() {

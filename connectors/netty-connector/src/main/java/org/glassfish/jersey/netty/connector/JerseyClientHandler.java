@@ -161,6 +161,14 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
         if (stream == null) {
             return;
         }
+        // the abandon of the response cancels the stream: the server stops the delivery of the
+        // remaining body instead of streaming it into the stalled fair share of the connection
+        nis.setAbandonedCallback(() -> {
+            final Http2MultiplexHandler router = ctx.pipeline().get(Http2MultiplexHandler.class);
+            if (router != null) {
+                router.cancelStream(streamId);
+            }
+        });
         nis.setConsumedCallback(consumed -> ctx.channel().eventLoop().execute(() -> {
             try {
                 connectionHandler.connection().local().flowController().consumeBytes(stream, consumed);
