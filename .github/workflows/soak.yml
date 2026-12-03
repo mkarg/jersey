@@ -20,6 +20,10 @@ on:
         required: false
         default: "45"
         type: string
+  push:
+    paths:
+      - ".github/workflows/soak.yml"
+      - "connectors/netty-connector/src/test/java/org/glassfish/jersey/netty/connector/Http2SoakTest.java"
 
 env:
   JAVA_VERSION: '21'
@@ -50,8 +54,9 @@ jobs:
           echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
       - name: Soak the Netty connector
         run: |
+          MINUTES="${{ inputs.minutes || '60' }}"
           mvn -B -f connectors/netty-connector test -Dlicense.skip=true -Dtest='Http2SoakTest' \
-            -DargLine="-Dsoak.minutes=${{ inputs.minutes }}"
+            -DargLine="-Dsoak.minutes=$MINUTES"
       - name: Soak summary
         if: always()
         run: 'grep -h "SOAK RESULT" connectors/netty-connector/target/surefire-reports/*-output.txt || true'
