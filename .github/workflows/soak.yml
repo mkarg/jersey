@@ -43,6 +43,10 @@ jobs:
   soak:
     timeout-minutes: 20
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scenarios: ["burst", "large", "redirect"]
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK ${{ env.JAVA_VERSION }}
@@ -60,7 +64,7 @@ jobs:
       - name: Soak the Netty connector
         env:
           SOAK_MINUTES: ${{ inputs.minutes || '5' }}
-          SOAK_SCENARIOS: ${{ inputs.scenarios || '' }}
+          SOAK_SCENARIOS: ${{ matrix.scenarios }}
         run: |
           # the thread dump monitor: a dump of every JVM every thirty seconds, so a stalled
           # scenario shows exactly where its threads are stuck (jps lists the surefire fork)
