@@ -118,6 +118,9 @@ public class Http2SoakTest {
         final int minutes = configured != null ? Integer.parseInt(configured)
                 : Integer.getInteger("soak.minutes", 0);
         Assumptions.assumeTrue(minutes > 0, "the soak runs only when SOAK_MINUTES=N or -Dsoak.minutes=N is set");
+        // surefire runs the test on a worker thread, not on main: the watchdog prints this
+        // thread's stack, so a stall shows exactly the frame it is stuck in
+        final Thread testThread = Thread.currentThread();
 
         final ClientConfig config = new ClientConfig();
         config.connectorProvider(new NettyConnectorProvider());
@@ -150,14 +153,9 @@ public class Http2SoakTest {
                 // every second print, the stack of the main thread: a stalled scenario shows
                 // exactly the frame it is stuck in (e.g. an unbounded entity read)
                 if (++tick % 2 == 0) {
-                    System.out.println("SOAK MAIN THREAD:");
-                    for (final java.util.Map.Entry<Thread, StackTraceElement[]> entry
-                            : Thread.getAllStackTraces().entrySet()) {
-                        if ("main".equals(entry.getKey().getName())) {
-                            for (final StackTraceElement frame : entry.getValue()) {
-                                System.out.println("    at " + frame);
-                            }
-                        }
+                    System.out.println("SOAK TEST THREAD (" + testThread.getName() + "):");
+                    for (final StackTraceElement frame : testThread.getStackTrace()) {
+                        System.out.println("    at " + frame);
                     }
                 }
             }
