@@ -370,6 +370,13 @@ final class Http2MultiplexHandler extends ChannelDuplexHandler {
      */
     void cancelStream(final int streamId) {
         ctx().channel().eventLoop().execute(() -> {
+            final Http2Stream stream = connection.stream(streamId);
+            if (stream == null || stream.state() == Http2Stream.State.CLOSED) {
+                // the stream ended meanwhile (its end raced the abandon of the caller): nothing
+                // is left to cancel, and the reset of a closed stream would be a protocol error
+                // that dooms the whole connection
+                return;
+            }
             final StreamBinding binding = streams.remove(streamId);
             if (binding != null) {
                 cancelInactivityTimeout(binding);
