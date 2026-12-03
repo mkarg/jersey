@@ -70,6 +70,9 @@ public class Http2SoakTest {
     /** The server port, so the stream handler can compose the redirect location. */
     private static final AttributeKey<Integer> SERVER_PORT = AttributeKey.valueOf("soakServerPort");
 
+    /** The scenario names of the soak iteration, for the progress and the stall attribution. */
+    private static final String[] PHASES = {"burst", "abandoned large", "redirect"};
+
     private NioEventLoopGroup serverGroup;
     private Channel serverChannel;
     private int port;
@@ -120,14 +123,38 @@ public class Http2SoakTest {
         config.connectorProvider(new NettyConnectorProvider());
         config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
         final ExecutorService loadPool = Executors.newFixedThreadPool(50);
+        // the phase of the current iteration, so the progress watchdog and the stack dumps of the
+        // Soak workflow can attribute a stall to its scenario
+        final AtomicInteger phase = new AtomicInteger();
+        final java.util.concurrent.atomic.AtomicLong iterationsDone =
+                new java.util.concurrent.atomic.AtomicLong();
         long requests = 0;
-        long errors = 0;
-        int iterations = 0;
+        long burstErrors = 0;
+        long largeErrors = 0;
+        long redirectErrors = 0;
         final long start = System.nanoTime();
+        // the progress watchdog: a stalled scenario becomes visible in the run log (a hung
+        // request would otherwise hang the whole soak without any hint of where)
+        final java.util.concurrent.atomic.AtomicBoolean running =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        final Thread watchdog = new Thread(() -> {
+            while (running.get()) {
+                try {
+                    TimeUnit.SECONDS.sleep(30);
+                } catch (final InterruptedException e) {
+                    return;
+                }
+                System.out.printf("SOAK PROGRESS: iteration %d, phase %d (%s)%n",
+                        iterationsDone.get(), phase.get(), PHASES[Math.max(0, phase.get())]);
+            }
+        });
+        watchdog.setDaemon(true);
+        watchdog.start();
         try (Client client = ClientBuilder.newClient(config)) {
             final long end = System.currentTimeMillis() + minutes * 60_000L;
             while (System.currentTimeMillis() < end) {
                 // the multiplexed burst: fifty concurrent requests over the shared connections
+                phase.set(0);
                 final List<CompletableFuture<Response>> burst = new ArrayList<>(50);
                 for (int i = 0; i < 50; i++) {
                     burst.add(CompletableFuture.supplyAsync(() -> client
@@ -139,45 +166,54 @@ public class Http2SoakTest {
                     try (Response response = future.get(20, TimeUnit.SECONDS)) {
                         if (response.getStatus() != 200
                                 || !"ok".equals(response.readEntity(String.class))) {
-                            errors++;
+                            burstErrors++;
                         }
                     } catch (final Exception e) {
-                        errors++;
+                        System.out.printf("SOAK STALL (burst): %s%n", e);
+                        burstErrors++;
                     }
                 }
                 // the abandoned large response: a few bytes are read and the close discards the
                 // rest — the next burst's throughput proves the flow control window recovers
+                phase.set(1);
                 requests++;
                 try (Response large = client.target("http://localhost:" + port + "/large")
-                        .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                        .request(MediaType.TEXT_PLAIN_TYPE).get(java.time.Duration.ofSeconds(60))) {
                     final InputStream entity = large.readEntity(InputStream.class);
                     entity.read();
                     entity.read();
                     entity.read();
                 } catch (final Exception e) {
-                    errors++;
+                    System.out.printf("SOAK STALL (large): %s%n", e);
+                    largeErrors++;
                 }
                 // the redirect: the followed request's connector must close with its response
+                phase.set(2);
                 requests++;
                 try (Response redirected = client.target("http://localhost:" + port + "/redirect")
-                        .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                        .request(MediaType.TEXT_PLAIN_TYPE).get(java.time.Duration.ofSeconds(60))) {
                     if (redirected.getStatus() != 200
                             || !"ok".equals(redirected.readEntity(String.class))) {
-                        errors++;
+                        redirectErrors++;
                     }
                 } catch (final Exception e) {
-                    errors++;
+                    System.out.printf("SOAK STALL (redirect): %s%n", e);
+                    redirectErrors++;
                 }
-                iterations++;
+                iterationsDone.incrementAndGet();
             }
         } finally {
+            running.set(false);
             loadPool.shutdownNow();
         }
         final double seconds = (System.nanoTime() - start) / 1_000_000_000d;
-        System.out.printf("SOAK RESULT: %d iterations, %d requests, %d errors, %d connections accepted,"
-                        + " %.0f requests/s%n",
-                iterations, requests, errors, acceptedConnections.get(), requests / seconds);
-        assertEquals(0, errors, "the soak had errors");
+        System.out.printf("SOAK RESULT: %d iterations, %d requests, %d burst errors, %d large errors,"
+                        + " %d redirect errors, %d connections accepted, %.0f requests/s%n",
+                iterationsDone.get(), requests, burstErrors, largeErrors, redirectErrors,
+                acceptedConnections.get(), requests / seconds);
+        assertEquals(0, burstErrors, "the soak had burst errors");
+        assertEquals(0, largeErrors, "the soak had abandoned-large errors");
+        assertEquals(0, redirectErrors, "the soak had redirect errors");
         assertTrue(acceptedConnections.get() <= 10,
                 "the soak leaked connections: " + acceptedConnections.get() + " accepted");
     }

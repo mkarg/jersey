@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   soak:
-    timeout-minutes: 90
+    timeout-minutes: 100
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,7 +56,28 @@ jobs:
         env:
           SOAK_MINUTES: ${{ inputs.minutes || '60' }}
         run: |
+          # the thread dump monitor: a dump every five minutes, so a stalled scenario shows
+          # exactly where its threads are stuck when the soak ends
+          (while true; do
+             sleep 300
+             PID=$(pgrep -f surefirebooter | head -1)
+             if [ -n "$PID" ]; then
+               {
+                 echo "===== $(date -u +%FT%TZ) ====="
+                 jstack "$PID" 2>&1
+               } >> /tmp/soak-stacks.log
+             fi
+           done) &
+          MONITOR=$!
           mvn -B -f connectors/netty-connector test -Dlicense.skip=true -Dtest='Http2SoakTest'
+          kill $MONITOR 2>/dev/null || true
+      - name: Upload the thread dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-stacks
+          path: /tmp/soak-stacks.log
+          if-no-files-found: ignore
       - name: Soak summary
         if: always()
-        run: 'grep -h "SOAK RESULT" connectors/netty-connector/target/surefire-reports/*-output.txt || true'
+        run: 'grep -h "SOAK RESULT\|SOAK PROGRESS\|SOAK STALL" connectors/netty-connector/target/surefire-reports/*-output.txt || true'
