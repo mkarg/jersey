@@ -63,7 +63,7 @@ import jakarta.ws.rs.core.Response;
  * bursts of concurrent requests, abandoned large responses (the flow control credit under load),
  * and redirects — for the configured duration, watching the throughput, the error count and the
  * accepted connection count (a leak would grow the latter). It runs only when the duration is
- * configured: {@code mvn test -Dtest=Http2SoakTest -DargLine="-Dsoak.minutes=45"}.
+ * configured: {@code SOAK_MINUTES=45 mvn test -Dtest=Http2SoakTest}.
  */
 public class Http2SoakTest {
 
@@ -111,8 +111,10 @@ public class Http2SoakTest {
      */
     @Test
     public void testSoak() throws Exception {
-        final int minutes = Integer.getInteger("soak.minutes", 0);
-        Assumptions.assumeTrue(minutes > 0, "the soak runs only when -Dsoak.minutes=N is configured");
+        final String configured = System.getenv("SOAK_MINUTES");
+        final int minutes = configured != null ? Integer.parseInt(configured)
+                : Integer.getInteger("soak.minutes", 0);
+        Assumptions.assumeTrue(minutes > 0, "the soak runs only when SOAK_MINUTES=N or -Dsoak.minutes=N is set");
 
         final ClientConfig config = new ClientConfig();
         config.connectorProvider(new NettyConnectorProvider());
