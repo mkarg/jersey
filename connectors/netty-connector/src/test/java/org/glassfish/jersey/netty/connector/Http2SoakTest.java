@@ -117,6 +117,9 @@ public class Http2SoakTest {
         final int minutes = configured != null ? Integer.parseInt(configured)
                 : Integer.getInteger("soak.minutes", 0);
         Assumptions.assumeTrue(minutes > 0, "the soak runs only when SOAK_MINUTES=N or -Dsoak.minutes=N is set");
+        // the diagnostic abort: end the soak at the first stall, so its wire log stays small
+        // and carries exactly the frames around the death
+        final boolean abortOnFirstStall = System.getenv().containsKey("SOAK_ABORT_ON_FIRST");
         // the scenario gate for the bisection of a stall: comma separated subset of
         // "burst,large,redirect" (empty runs all)
         final String scenarios = System.getenv().getOrDefault("SOAK_SCENARIOS", "");
@@ -240,6 +243,9 @@ public class Http2SoakTest {
                 } catch (final Exception e) {
                     System.out.printf("SOAK STALL (large): %s%n", e);
                     largeErrors++;
+                    if (abortOnFirstStall) {
+                        throw new AssertionError("SOAK ABORT: the first abandoned-large stall", e);
+                    }
                 }
                 }
                 // the redirect: the followed request's connector must close with its response

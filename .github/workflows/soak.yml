@@ -65,6 +65,7 @@ jobs:
         env:
           SOAK_MINUTES: ${{ inputs.minutes || '5' }}
           SOAK_SCENARIOS: ${{ matrix.scenarios }}
+          SOAK_ABORT_ON_FIRST: '1'
         run: |
           # the thread dump monitor: a dump of every JVM every thirty seconds, so a stalled
           # scenario shows exactly where its threads are stuck (jps lists the surefire fork)
