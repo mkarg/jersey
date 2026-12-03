@@ -177,12 +177,23 @@ public class Http2SoakTest {
                 // rest — the next burst's throughput proves the flow control window recovers
                 phase.set(1);
                 requests++;
-                try (Response large = client.target("http://localhost:" + port + "/large")
-                        .request(MediaType.TEXT_PLAIN_TYPE).get(java.time.Duration.ofSeconds(60))) {
-                    final InputStream entity = large.readEntity(InputStream.class);
-                    entity.read();
-                    entity.read();
-                    entity.read();
+                try {
+                    // the delivery and the reads are bounded by the future, so a stalled large
+                    // response surfaces as an attributed error instead of a silent hang
+                    final int failed = CompletableFuture.supplyAsync(() -> {
+                        try (Response large = client.target("http://localhost:" + port + "/large")
+                                .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                            final InputStream entity = large.readEntity(InputStream.class);
+                            entity.read();
+                            entity.read();
+                            entity.read();
+                            return 0;
+                        } catch (final Exception e) {
+                            System.out.printf("SOAK STALL (large delivery): %s%n", e);
+                            return 1;
+                        }
+                    }, loadPool).get(60, TimeUnit.SECONDS);
+                    largeErrors += failed;
                 } catch (final Exception e) {
                     System.out.printf("SOAK STALL (large): %s%n", e);
                     largeErrors++;
@@ -190,8 +201,10 @@ public class Http2SoakTest {
                 // the redirect: the followed request's connector must close with its response
                 phase.set(2);
                 requests++;
-                try (Response redirected = client.target("http://localhost:" + port + "/redirect")
-                        .request(MediaType.TEXT_PLAIN_TYPE).get(java.time.Duration.ofSeconds(60))) {
+                try (Response redirected = CompletableFuture.supplyAsync(() -> client
+                        .target("http://localhost:" + port + "/redirect")
+                        .request(MediaType.TEXT_PLAIN_TYPE).get(), loadPool)
+                        .get(60, TimeUnit.SECONDS)) {
                     if (redirected.getStatus() != 200
                             || !"ok".equals(redirected.readEntity(String.class))) {
                         redirectErrors++;
