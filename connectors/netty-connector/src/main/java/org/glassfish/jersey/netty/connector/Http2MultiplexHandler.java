@@ -384,7 +384,7 @@ final class Http2MultiplexHandler extends ChannelDuplexHandler {
                 connectionHandler.encoder().writeRstStream(ctx(), streamId,
                         io.netty.handler.codec.http2.Http2Error.CANCEL.code(), ctx().channel().newPromise());
                 ctx().channel().flush();
-            } catch (final Http2Exception | RuntimeException e) {
+            } catch (final RuntimeException e) {
                 // the stream may be closed already (its end raced the abandon): nothing to cancel
             }
             closeIfDrained(ctx());
