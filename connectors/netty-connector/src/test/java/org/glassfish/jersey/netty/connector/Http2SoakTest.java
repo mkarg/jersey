@@ -223,7 +223,13 @@ public class Http2SoakTest {
                             entity.read();
                             return 0;
                         } catch (final Exception e) {
-                            System.out.printf("SOAK STALL (large delivery): %s%n", e);
+                            // the full cause chain: the top level message alone does not tell
+                            // which layer failed the delivery
+                            final StringBuilder causes = new StringBuilder(String.valueOf(e));
+                            for (Throwable cause = e.getCause(); cause != null; cause = cause.getCause()) {
+                                causes.append(" <- ").append(cause);
+                            }
+                            System.out.printf("SOAK STALL (large delivery): %s%n", causes);
                             return 1;
                         }
                     }, loadPool).get(60, TimeUnit.SECONDS);
