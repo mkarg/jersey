@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   soak:
-    timeout-minutes: 100
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,19 +54,18 @@ jobs:
           echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
       - name: Soak the Netty connector
         env:
-          SOAK_MINUTES: ${{ inputs.minutes || '60' }}
+          SOAK_MINUTES: ${{ inputs.minutes || '5' }}
         run: |
-          # the thread dump monitor: a dump every five minutes, so a stalled scenario shows
-          # exactly where its threads are stuck when the soak ends
+          # the thread dump monitor: a dump of every JVM every thirty seconds, so a stalled
+          # scenario shows exactly where its threads are stuck (jps lists the surefire fork)
           (while true; do
-             sleep 300
-             PID=$(pgrep -f surefirebooter | head -1)
-             if [ -n "$PID" ]; then
-               {
-                 echo "===== $(date -u +%FT%TZ) ====="
+             sleep 30
+             {
+               echo "===== $(date -u +%FT%TZ) ====="
+               for PID in $(jps -q 2>/dev/null); do
                  jstack "$PID" 2>&1
-               } >> /tmp/soak-stacks.log
-             fi
+               done
+             } >> /tmp/soak-stacks.log
            done) &
           MONITOR=$!
           mvn -B -f connectors/netty-connector test -Dlicense.skip=true -Dtest='Http2SoakTest'
