@@ -153,9 +153,23 @@ public class Http2SoakTest {
                 // every second print, the stack of the main thread: a stalled scenario shows
                 // exactly the frame it is stuck in (e.g. an unbounded entity read)
                 if (++tick % 2 == 0) {
-                    System.out.println("SOAK TEST THREAD (" + testThread.getName() + "):");
-                    for (final StackTraceElement frame : testThread.getStackTrace()) {
-                        System.out.println("    at " + frame);
+                    // the full dump: the stalled reader thread alone does not tell whether the
+                    // bytes are stuck on the client's event loop, in the flow control, or on
+                    // the raw server's single loop thread (all of them live in this JVM)
+                    System.out.println("SOAK THREADS:");
+                    for (final java.util.Map.Entry<Thread, StackTraceElement[]> entry
+                            : Thread.getAllStackTraces().entrySet()) {
+                        final Thread thread = entry.getKey();
+                        final StackTraceElement[] frames = entry.getValue();
+                        if (frames.length == 0 || !thread.isAlive()) {
+                            continue;
+                        }
+                        final StringBuilder stack = new StringBuilder();
+                        for (final StackTraceElement frame : frames) {
+                            stack.append("\n    at ").append(frame);
+                        }
+                        System.out.println("SOAK THREAD \"" + thread.getName() + "\" ("
+                                + thread.getState() + "):" + stack);
                     }
                 }
             }
