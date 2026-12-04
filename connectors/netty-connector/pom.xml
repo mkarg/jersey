@@ -100,6 +100,19 @@
     <build>
         <plugins>
             <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- the tests of this connector are compiled into its module's packages,
+                     so they cannot form a split test module, and a patched module descriptor
+                     would drag the whole module path into the test graph (the optional
+                     marshalling of the netty codec modules breaks that resolution); the tests
+                     run on the class path instead: the unnamed module reads all of them,
+                     including the grizzly HTTP/2 server of the soak -->
+                    <useModulePath>false</useModulePath>
+                </configuration>
+            </plugin>
+            <plugin>
                 <groupId>com.sun.istack</groupId>
                 <artifactId>istack-commons-maven-plugin</artifactId>
                 <inherited>true</inherited>
