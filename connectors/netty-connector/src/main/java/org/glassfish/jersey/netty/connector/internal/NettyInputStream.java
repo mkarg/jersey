@@ -83,8 +83,8 @@ public class NettyInputStream extends InputStream {
 
     /**
      * Sets the callback that is run when the stream is abandoned (the stream is closed before
-     * its end arrived). The callback must end the stream's competition for the connection: a
-     * reset while the budget allows it, a deprioritized drain beyond it.
+     * its end arrived). The callback must cancel the HTTP/2 stream, so the peer stops the
+     * delivery of the remaining body (the standard's answer to the lost interest of the caller).
      *
      * @param abandonedCallback the callback, or {@code null}.
      */
@@ -141,10 +141,9 @@ public class NettyInputStream extends InputStream {
         // multiplexed HTTP/2 would never be updated for them
         reportConsumed(current == null || buffer == null ? 0 : currentSize - buffer.remaining() - reportedForCurrent);
 
-        // the stream is abandoned while it is still open (its end has not arrived): its
-        // remaining body drains on through the flow control credit (bounded by the window), but
-        // it must not compete for the connection's fair share anymore - the live streams of
-        // the connection have to receive the window, not a body nobody reads
+        // the stream is abandoned while it is still open (its end has not arrived): the caller
+        // is no longer interested in the remaining body, so the stream is cancelled (the close
+        // keeps the credit of the bytes it did read, as usual)
         final boolean abandoned = !end && abandonedCallback != null;
 
         releaseByteBuf();

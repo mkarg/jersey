@@ -161,9 +161,8 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
         if (stream == null) {
             return;
         }
-        // the abandon of the response resets the stream while the budget allows it (the server
-        // drops the remaining body at once), and drains it deprioritized beyond the budget (a
-        // reset storm would kill the connection by the peer's frame rate limit)
+        // the abandon of the response cancels the stream: the caller is no longer interested
+        // in the remaining body, and the CANCEL reset is the standard's answer to that state
         nis.setAbandonedCallback(() -> {
             final Http2MultiplexHandler router = ctx.pipeline().get(Http2MultiplexHandler.class);
             if (router != null) {
