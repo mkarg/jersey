@@ -109,12 +109,19 @@ public class Http2SoakTest {
     }
 
     private void startGrizzlyServer() throws Exception {
+        // the free port for the listener, probed through a server socket (the listener itself
+        // does not report the port it bound itself)
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0)) {
+            grizzlyPort = probe.getLocalPort();
+        }
         grizzlyServer = new HttpServer();
-        final NetworkListener listener = new NetworkListener("soak", "localhost", 0);
+        final NetworkListener listener = new NetworkListener("soak", "localhost", grizzlyPort);
         // the backend must not be the bottleneck of the soak: the handlers run on virtual
-        // threads, so the concurrent requests of the bursts are all served at once
-        listener.getTransport().setWorkerThreadPool(java.util.concurrent.Executors
-                .newVirtualThreadPerTaskExecutor());
+        // threads (through the runtime's executor abstraction, as the grizzly container does),
+        // so the concurrent requests of the bursts are all served at once
+        final org.glassfish.jersey.innate.virtual.LoomishExecutors executors =
+                org.glassfish.jersey.innate.VirtualThreadUtil.withConfig(null, false);
+        listener.getTransport().setWorkerThreadPool(executors.newCachedThreadPool());
         // the HTTP/2 of Grizzly: the cleartext listener serves the prior knowledge of h2c
         listener.registerAddOn(new Http2AddOn());
         grizzlyServer.addListener(listener);
@@ -125,7 +132,7 @@ public class Http2SoakTest {
                 final String uri = request.getRequestURI();
                 if (uri.contains("/redirect")) {
                     response.setStatus(302);
-                    response.setHeader("Location", "http://localhost:" + port + "/small");
+                    response.setHeader("Location", "http://localhost:" + grizzlyPort + "/small");
                     return;
                 }
                 if (uri.contains("/large")) {
@@ -138,7 +145,6 @@ public class Http2SoakTest {
             }
         });
         grizzlyServer.start();
-        grizzlyPort = ((java.net.InetSocketAddress) listener.getBindAddress()).getPort();
     }
 
     private void startNettyServer() throws Exception {
