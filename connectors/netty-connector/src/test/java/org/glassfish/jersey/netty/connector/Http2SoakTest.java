@@ -65,9 +65,12 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
- * The soak of the HTTP/2 connector: sustained mixed load over one shared client (the repeated
- * validation round), served by the raw Netty HTTP/2 server or by the Grizzly HTTP/2 server
- * (SOAK_SERVER), so the client is validated against more than one implementation of the standard — multiplexed
+ * The soak of the HTTP/2 connector: sustained mixed load over one shared client, served
+ * alternately by two HTTP/2 backends (round robin): the raw Netty HTTP/2 server and the
+ * Grizzly HTTP/2 server. The client is validated against more than one implementation of the
+ * standard, and the two backends are two destinations of the client's pool, so its
+ * per-destination isolation (the separate pools, capacity gates and drainings) is exercised
+ * too — multiplexed
  * bursts of concurrent requests, abandoned large responses (the flow control credit under load),
  * and redirects — for the configured duration, watching the throughput, the error count and the
  * accepted connection count (a leak would grow the latter). It runs only when the duration is
@@ -92,21 +95,18 @@ public class Http2SoakTest {
     private NioEventLoopGroup serverGroup;
     private Channel serverChannel;
     private HttpServer grizzlyServer;
-    private int port;
+    private int nettyPort;
+    private int grizzlyPort;
     private final AtomicInteger acceptedConnections = new AtomicInteger();
 
     /**
-     * Starts the server of the soak: the raw Netty HTTP/2 server by default, or the Grizzly
-     * HTTP/2 server (a second implementation of the standard, configured by SOAK_SERVER), so
-     * the client is validated against more than one product.
+     * Starts the servers of the soak: the raw Netty HTTP/2 server and the Grizzly HTTP/2
+     * server, two implementations of the standard and two destinations of the client's pool.
      */
     @BeforeEach
     public void startServer() throws Exception {
-        if ("grizzly".equals(System.getenv("SOAK_SERVER"))) {
-            startGrizzlyServer();
-            return;
-        }
         startNettyServer();
+        startGrizzlyServer();
     }
 
     private void startGrizzlyServer() throws Exception {
@@ -134,7 +134,7 @@ public class Http2SoakTest {
             }
         });
         grizzlyServer.start();
-        port = ((java.net.InetSocketAddress) listener.getBindAddress()).getPort();
+        grizzlyPort = ((java.net.InetSocketAddress) listener.getBindAddress()).getPort();
     }
 
     private void startNettyServer() throws Exception {
@@ -153,7 +153,7 @@ public class Http2SoakTest {
              }
          });
         serverChannel = b.bind(0).sync().channel();
-        port = ((InetSocketAddress) serverChannel.localAddress()).getPort();
+        nettyPort = ((InetSocketAddress) serverChannel.localAddress()).getPort();
     }
 
     @AfterEach
@@ -250,9 +250,16 @@ public class Http2SoakTest {
         watchdog.start();
         java.util.concurrent.atomic.AtomicReference<Exception> abort =
                 new java.util.concurrent.atomic.AtomicReference<>();
+        // the error attribution per backend, so a stall names its server
+        final long[] backendErrors = new long[2];
         try (Client client = ClientBuilder.newClient(config)) {
             final long end = System.currentTimeMillis() + minutes * 60_000L;
             while (System.currentTimeMillis() < end && abort.get() == null) {
+                // the round robin: every iteration addresses the other backend, so both
+                // implementations of the standard carry the load, and the client's pool holds
+                // the two destinations at once (its per-destination isolation is exercised)
+                final boolean left = iterationsDone.get() % 2 == 0;
+                final int port = left ? nettyPort : grizzlyPort;
                 // the multiplexed burst: fifty concurrent requests over the shared connections
                 if (runBurst) {
                 phase.set(0);
@@ -270,8 +277,9 @@ public class Http2SoakTest {
                             burstErrors++;
                         }
                     } catch (final Exception e) {
-                        System.out.printf("SOAK STALL (burst): %s%n", e);
+                        System.out.printf("SOAK STALL (burst, %s): %s%n", left ? "netty" : "grizzly", e);
                         burstErrors++;
+                        backendErrors[left ? 0 : 1]++;
                     }
                 }
                 }
@@ -304,8 +312,9 @@ public class Http2SoakTest {
                     }, loadPool).get(60, TimeUnit.SECONDS);
                     largeErrors += failed;
                 } catch (final Exception e) {
-                    System.out.printf("SOAK STALL (large): %s%n", e);
+                    System.out.printf("SOAK STALL (large, %s): %s%n", left ? "netty" : "grizzly", e);
                     largeErrors++;
+                    backendErrors[left ? 0 : 1]++;
                     if (abortOnFirstStall) {
                         abort.set(e);
                     }
@@ -324,8 +333,9 @@ public class Http2SoakTest {
                         redirectErrors++;
                     }
                 } catch (final Exception e) {
-                    System.out.printf("SOAK STALL (redirect): %s%n", e);
+                    System.out.printf("SOAK STALL (redirect, %s): %s%n", left ? "netty" : "grizzly", e);
                     redirectErrors++;
+                    backendErrors[left ? 0 : 1]++;
                 }
                 }
                 final long done = iterationsDone.incrementAndGet();
@@ -353,8 +363,10 @@ public class Http2SoakTest {
             loadPool.shutdownNow();
         }
         final double seconds = (System.nanoTime() - start) / 1_000_000_000d;
-        System.out.printf("SOAK RESULT: %d iterations, %d requests, %d burst errors, %d large errors,"
-                        + " %d redirect errors, %d connections accepted, %.0f requests/s%n",
+        System.out.printf("SOAK RESULT (netty %d errors, grizzly %d errors): %d iterations, %d requests,"
+                        + " %d burst errors, %d large errors, %d redirect errors,"
+                        + " %d connections accepted, %.0f requests/s%n",
+                backendErrors[0], backendErrors[1],
                 iterationsDone.get(), requests, burstErrors, largeErrors, redirectErrors,
                 acceptedConnections.get(), requests / seconds);
         assertEquals(0, burstErrors, "the soak had burst errors");
