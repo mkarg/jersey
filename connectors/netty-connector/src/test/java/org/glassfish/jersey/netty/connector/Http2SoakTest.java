@@ -34,6 +34,13 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import org.glassfish.grizzly.http.server.HttpHandler;
+import org.glassfish.grizzly.http.server.HttpServer;
+import org.glassfish.grizzly.http.server.NetworkListener;
+import org.glassfish.grizzly.http.server.Request;
+import org.glassfish.grizzly.http.server.Response;
+import org.glassfish.grizzly.http2.Http2AddOn;
+
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -58,7 +65,9 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
- * The soak of the HTTP/2 connector: sustained mixed load over one shared client (the repeated validation round) — multiplexed
+ * The soak of the HTTP/2 connector: sustained mixed load over one shared client (the repeated
+ * validation round), served by the raw Netty HTTP/2 server or by the Grizzly HTTP/2 server
+ * (SOAK_SERVER), so the client is validated against more than one implementation of the standard — multiplexed
  * bursts of concurrent requests, abandoned large responses (the flow control credit under load),
  * and redirects — for the configured duration, watching the throughput, the error count and the
  * accepted connection count (a leak would grow the latter). It runs only when the duration is
@@ -69,16 +78,66 @@ public class Http2SoakTest {
     /** The server port, so the stream handler can compose the redirect location. */
     private static final AttributeKey<Integer> SERVER_PORT = AttributeKey.valueOf("soakServerPort");
 
+    /** The large body of the soak, a plain text of five MB. */
+    private static final String LARGE_BODY;
+    static {
+        final char[] body = new char[5 * 1024 * 1024];
+        java.util.Arrays.fill(body, 'a');
+        LARGE_BODY = new String(body);
+    }
+
     /** The scenario names of the soak iteration, for the progress and the stall attribution. */
     private static final String[] PHASES = {"burst", "abandoned large", "redirect"};
 
     private NioEventLoopGroup serverGroup;
     private Channel serverChannel;
+    private HttpServer grizzlyServer;
     private int port;
     private final AtomicInteger acceptedConnections = new AtomicInteger();
 
+    /**
+     * Starts the server of the soak: the raw Netty HTTP/2 server by default, or the Grizzly
+     * HTTP/2 server (a second implementation of the standard, configured by SOAK_SERVER), so
+     * the client is validated against more than one product.
+     */
     @BeforeEach
     public void startServer() throws Exception {
+        if ("grizzly".equals(System.getenv("SOAK_SERVER"))) {
+            startGrizzlyServer();
+            return;
+        }
+        startNettyServer();
+    }
+
+    private void startGrizzlyServer() throws Exception {
+        grizzlyServer = new HttpServer();
+        final NetworkListener listener = new NetworkListener("soak", "localhost", 0);
+        // the HTTP/2 of Grizzly: the cleartext listener serves the prior knowledge of h2c
+        listener.registerAddOn(new Http2AddOn());
+        grizzlyServer.addListener(listener);
+        grizzlyServer.getServerConfiguration().addHttpHandler(new HttpHandler() {
+            @Override
+            public void service(final Request request, final Response response) throws Exception {
+                final String uri = request.getRequestURI();
+                if (uri.contains("/redirect")) {
+                    response.setStatus(302);
+                    response.setHeader("Location", "http://localhost:" + port + "/small");
+                    return;
+                }
+                if (uri.contains("/large")) {
+                    response.setContentType("text/plain");
+                    response.getWriter().write(LARGE_BODY);
+                    return;
+                }
+                response.setContentType("text/plain");
+                response.getWriter().write("ok");
+            }
+        });
+        grizzlyServer.start();
+        port = ((java.net.InetSocketAddress) listener.getBindAddress()).getPort();
+    }
+
+    private void startNettyServer() throws Exception {
         serverGroup = new NioEventLoopGroup(1);
         final ServerBootstrap b = new ServerBootstrap();
         b.group(serverGroup)
@@ -102,7 +161,12 @@ public class Http2SoakTest {
         if (serverChannel != null) {
             serverChannel.close();
         }
-        serverGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+        if (serverGroup != null) {
+            serverGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+        }
+        if (grizzlyServer != null) {
+            grizzlyServer.shutdownNow();
+        }
     }
 
     /**

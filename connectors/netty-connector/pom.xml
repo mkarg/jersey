@@ -65,6 +65,13 @@
         </dependency>
 
         <dependency>
+            <!-- the soak of the connector runs against a second HTTP/2 implementation, so the
+             client is validated against another product's implementation of the standard -->
+            <groupId>org.glassfish.grizzly</groupId>
+            <artifactId>grizzly-http2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <!-- cannot be netty, since netty container depends on netty connector. -->
             <groupId>org.glassfish.jersey.test-framework.providers</groupId>
             <artifactId>jersey-test-framework-provider-grizzly2</artifactId>

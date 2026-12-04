@@ -41,12 +41,15 @@ concurrency:
 
 jobs:
   soak:
-    timeout-minutes: 20
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        scenarios: ["burst", "large", "redirect"]
+        # the client is validated against two implementations of the standard: the raw Netty
+        # HTTP/2 server and the Grizzly HTTP/2 server - the problems of the connector showed
+        # within the first minutes, so each run is thirty minutes instead of an hour
+        server: ["netty", "grizzly"]
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK ${{ env.JAVA_VERSION }}
@@ -63,8 +66,8 @@ jobs:
           echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
       - name: Soak the Netty connector
         env:
-          SOAK_MINUTES: ${{ inputs.minutes || '2' }}
-          SOAK_SCENARIOS: ${{ matrix.scenarios }}
+          SOAK_MINUTES: ${{ inputs.minutes || '30' }}
+          SOAK_SERVER: ${{ matrix.server }}
           SOAK_ABORT_ON_FIRST: '1'
         run: |
           # the thread dump monitor: a dump of every JVM every thirty seconds, so a stalled
