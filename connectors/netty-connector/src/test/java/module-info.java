@@ -41,12 +41,14 @@ module org.glassfish.jersey.netty.connector {
     requires org.junit.jupiter.engine;
     requires org.hamcrest;
 
+    requires org.glassfish.grizzly;
     requires org.glassfish.grizzly.http;
     requires org.glassfish.grizzly.http.server;
     requires org.glassfish.grizzly.http2;
 
     requires org.glassfish.jersey.tests.framework.core;
     requires org.glassfish.jersey.tests.framework.provider.grizzly;
+    requires org.glassfish.jersey.tests.framework.provider.jetty;
 
     requires org.glassfish.jersey.core.common;
     requires org.glassfish.jersey.core.client;
