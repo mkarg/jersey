@@ -133,6 +133,9 @@ public class Http2SoakTest {
         final ClientConfig config = new ClientConfig();
         config.connectorProvider(new NettyConnectorProvider());
         config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
+        // the wire log of the abort run is small (the run ends at the first stall), and it
+        // carries the frames of the connection death
+        config.property(NettyClientProperties.LOGGING_ENABLED, Boolean.TRUE);
         final ExecutorService loadPool = Executors.newFixedThreadPool(50);
         // the phase of the current iteration, so the progress watchdog and the stack dumps of the
         // Soak workflow can attribute a stall to its scenario
@@ -184,9 +187,11 @@ public class Http2SoakTest {
         });
         watchdog.setDaemon(true);
         watchdog.start();
+        java.util.concurrent.atomic.AtomicReference<Exception> abort =
+                new java.util.concurrent.atomic.AtomicReference<>();
         try (Client client = ClientBuilder.newClient(config)) {
             final long end = System.currentTimeMillis() + minutes * 60_000L;
-            while (System.currentTimeMillis() < end) {
+            while (System.currentTimeMillis() < end && abort.get() == null) {
                 // the multiplexed burst: fifty concurrent requests over the shared connections
                 if (runBurst) {
                 phase.set(0);
@@ -241,7 +246,7 @@ public class Http2SoakTest {
                     System.out.printf("SOAK STALL (large): %s%n", e);
                     largeErrors++;
                     if (abortOnFirstStall) {
-                        throw new AssertionError("SOAK ABORT: the first abandoned-large stall", e);
+                        abort.set(e);
                     }
                 }
                 }
@@ -265,6 +270,10 @@ public class Http2SoakTest {
                 final long done = iterationsDone.incrementAndGet();
                 if (done % 10 == 0) {
                     System.out.printf("SOAK ITERATION %d DONE%n", done);
+                }
+                if (abort.get() != null) {
+                    System.out.println("SOAK ABORT: the first abandoned-large stall ends the run");
+                    throw new AssertionError("the first abandoned-large stall", abort.get());
                 }
             }
         } finally {
