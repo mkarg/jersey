@@ -268,6 +268,18 @@ public class Http2SoakTest {
                 if (done % 10 == 0) {
                     System.out.printf("SOAK ITERATION %d DONE%n", done);
                 }
+                if (runLarge && abort.get() == null) {
+                    // the abandonment pace: three per second stay deep inside the reset budget
+                    // of the connection (the peer ends the connection after two hundred reset
+                    // frames within thirty seconds - the protocol's rate limit against reset
+                    // storms), so this sustained rate exercises the reset path, not its limit
+                    try {
+                        TimeUnit.MILLISECONDS.sleep(300);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
                 if (abort.get() != null) {
                     System.out.println("SOAK ABORT: the first abandoned-large stall ends the run");
                     throw new AssertionError("the first abandoned-large stall", abort.get());
