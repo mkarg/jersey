@@ -31,6 +31,7 @@ import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http2.Http2Connection;
 import io.netty.handler.codec.http2.Http2Exception;
+import io.netty.handler.codec.http2.HttpToHttp2ConnectionHandler;
 import io.netty.handler.codec.http2.Http2HeadersFrame;
 import io.netty.handler.codec.http2.Http2Stream;
 import io.netty.util.concurrent.Future;
@@ -357,6 +358,39 @@ final class Http2MultiplexHandler extends ChannelDuplexHandler {
             return;
         }
         super.channelRead(ctx, msg);
+    }
+
+    /**
+     * Deprioritizes one stream: the caller abandoned its response before the end arrived, so
+     * the remaining body drains in the background (through the flow control credit, bounded by
+     * the window), but the server's fair share scheduling must spend the connection window on
+     * the live streams instead: the abandoned stream's priority weight drops to the minimum.
+     * The stream itself is not reset - a reset storm of many abandoned responses would blow the
+     * frame rate limit of the peer (two hundred reset frames within thirty seconds end the
+     * connection with an enhance your calm), and each reset draws a counter reset for every
+     * data frame already in flight, so the drain is the safe way to end the stream: it runs to
+     * its END_STREAM, the binding drops, the stream closes, and the connection capacity is
+     * restored.
+     */
+    void deprioritizeStream(final int streamId) {
+        ctx().channel().eventLoop().execute(() -> {
+            final Http2Stream stream = connection.stream(streamId);
+            if (stream == null || stream.state() == Http2Stream.State.CLOSED) {
+                // the stream ended meanwhile (its end raced the abandon of the caller): the
+                // stream is already closing itself, nothing to deprioritize
+                return;
+            }
+            final HttpToHttp2ConnectionHandler connectionHandler =
+                    (HttpToHttp2ConnectionHandler) ctx().pipeline().get(HttpToHttp2ConnectionHandler.class);
+            try {
+                connectionHandler.encoder().writePriority(ctx(), streamId, 0, (short) 1, false,
+                        ctx().channel().newPromise());
+                ctx().channel().flush();
+            } catch (final RuntimeException e) {
+                // the stream may have closed in the meantime: the priority of a closed stream
+                // is irrelevant, its window settles with its close
+            }
+        });
     }
 
     /**

@@ -161,6 +161,14 @@ class JerseyClientHandler extends SimpleChannelInboundHandler<HttpObject> {
         if (stream == null) {
             return;
         }
+        // the abandon of the response deprioritizes the stream: its remaining body drains in
+        // the background, and the live streams of the connection receive the window share
+        nis.setAbandonedCallback(() -> {
+            final Http2MultiplexHandler router = ctx.pipeline().get(Http2MultiplexHandler.class);
+            if (router != null) {
+                router.deprioritizeStream(streamId);
+            }
+        });
         nis.setConsumedCallback(consumed -> ctx.channel().eventLoop().execute(() -> {
             try {
                 connectionHandler.connection().local().flowController().consumeBytes(stream, consumed);

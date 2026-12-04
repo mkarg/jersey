@@ -58,6 +58,9 @@ public class NettyInputStream extends InputStream {
 
     private ConsumedCallback consumedCallback;
 
+    /** Signals that the stream was abandoned before its end (close without the full body). */
+    private Runnable abandonedCallback;
+
     /** The size of {@link #current} when it was taken from the queue. */
     private int currentSize;
     /** The number of bytes of {@link #current} already reported as consumed. */
@@ -76,6 +79,18 @@ public class NettyInputStream extends InputStream {
      */
     public void setConsumedCallback(ConsumedCallback consumedCallback) {
         this.consumedCallback = consumedCallback;
+    }
+
+    /**
+     * Sets the callback that is run when the stream is abandoned (the stream is closed before
+     * its end arrived). The callback must deprioritize the HTTP/2 stream, so the server's fair
+     * share scheduling spends the connection window on the live streams while the abandoned
+     * stream drains its remaining body in the background.
+     *
+     * @param abandonedCallback the callback, or {@code null}.
+     */
+    public void setAbandonedCallback(Runnable abandonedCallback) {
+        this.abandonedCallback = abandonedCallback;
     }
 
     @Override
@@ -127,9 +142,19 @@ public class NettyInputStream extends InputStream {
         // multiplexed HTTP/2 would never be updated for them
         reportConsumed(current == null || buffer == null ? 0 : currentSize - buffer.remaining() - reportedForCurrent);
 
+        // the stream is abandoned while it is still open (its end has not arrived): its
+        // remaining body drains on through the flow control credit (bounded by the window), but
+        // it must not compete for the connection's fair share anymore - the live streams of
+        // the connection have to receive the window, not a body nobody reads
+        final boolean abandoned = !end && abandonedCallback != null;
+
         releaseByteBuf();
 
         cleanup(true);
+
+        if (abandoned) {
+            abandonedCallback.run();
+        }
     }
 
     private void releaseByteBuf() {
