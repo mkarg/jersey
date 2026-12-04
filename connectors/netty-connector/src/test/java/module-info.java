@@ -39,6 +39,7 @@ module org.glassfish.jersey.netty.connector {
 
     requires org.junit.jupiter.api;
     requires org.junit.jupiter.engine;
+    requires org.hamcrest;
 
     requires org.glassfish.grizzly.http;
     requires org.glassfish.grizzly.http.server;
