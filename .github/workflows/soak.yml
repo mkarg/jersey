@@ -29,6 +29,9 @@ on:
     paths:
       - ".github/workflows/soak.yml"
       - "connectors/netty-connector/src/test/java/org/glassfish/jersey/netty/connector/Http2SoakTest.java"
+      - "connectors/netty-connector/src/test/java/module-info.java"
+      - "connectors/netty-connector/src/main/java/module-info.java"
+      - "connectors/netty-connector/pom.xml"
 
 env:
   JAVA_VERSION: '21'
