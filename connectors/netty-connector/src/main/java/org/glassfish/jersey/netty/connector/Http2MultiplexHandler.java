@@ -361,34 +361,73 @@ final class Http2MultiplexHandler extends ChannelDuplexHandler {
     }
 
     /**
-     * Deprioritizes one stream: the caller abandoned its response before the end arrived, so
-     * the remaining body drains in the background (through the flow control credit, bounded by
-     * the window), but the server's fair share scheduling must spend the connection window on
-     * the live streams instead: the abandoned stream's priority weight drops to the minimum.
-     * The stream itself is not reset - a reset storm of many abandoned responses would blow the
-     * frame rate limit of the peer (two hundred reset frames within thirty seconds end the
-     * connection with an enhance your calm), and each reset draws a counter reset for every
-     * data frame already in flight, so the drain is the safe way to end the stream: it runs to
-     * its END_STREAM, the binding drops, the stream closes, and the connection capacity is
-     * restored.
+     * The time window of the reset budget (thirty seconds), mirroring the frame rate limit of
+     * the peer: two hundred reset frames within thirty seconds end the connection.
      */
-    void deprioritizeStream(final int streamId) {
+    private static final long RST_WINDOW_NANOS = 30_000_000_000L;
+
+    /**
+     * The reset budget itself: thirty resets within the window are safely below the two hundred
+     * the peer tolerates, even with the counter reset each of them draws for the data frames
+     * already in flight.
+     */
+    private static final int RST_BUDGET = 30;
+
+    /** The sending times of the recent resets, for the budget accounting. */
+    private final java.util.ArrayDeque<Long> rstTimes = new java.util.ArrayDeque<>();
+
+    /**
+     * Abandons one stream: the caller closed its response before the end arrived. A single
+     * abandonment resets the stream (RST_STREAM, CANCEL): the server drops the remaining body
+     * immediately, and the stream closes at once. Sustained abandonment must not storm resets
+     * though: the peer ends the connection after two hundred reset frames within thirty
+     * seconds (an enhance your calm), and every reset draws a counter reset for each data
+     * frame already in flight - so the budget of this connection is thirty resets per window,
+     * and every abandoned stream beyond it deprioritizes instead: its remaining body drains in
+     * the background through the flow control credit (bounded by the window) while the live
+     * streams of the connection receive the scheduling share, and the abandoned stream ends at
+     * its END_STREAM (its binding drops, its capacity is restored).
+     */
+    void abandonStream(final int streamId) {
         ctx().channel().eventLoop().execute(() -> {
             final Http2Stream stream = connection.stream(streamId);
             if (stream == null || stream.state() == Http2Stream.State.CLOSED) {
                 // the stream ended meanwhile (its end raced the abandon of the caller): the
-                // stream is already closing itself, nothing to deprioritize
+                // stream is already closing itself, nothing to abandon
                 return;
             }
             final HttpToHttp2ConnectionHandler connectionHandler =
                     (HttpToHttp2ConnectionHandler) ctx().pipeline().get(HttpToHttp2ConnectionHandler.class);
+            final long now = System.nanoTime();
+            while (!rstTimes.isEmpty() && now - rstTimes.peekFirst() > RST_WINDOW_NANOS) {
+                rstTimes.pollFirst();
+            }
             try {
-                connectionHandler.encoder().writePriority(ctx(), streamId, 0, (short) 1, false,
-                        ctx().channel().newPromise());
-                ctx().channel().flush();
+                if (rstTimes.size() < RST_BUDGET) {
+                    // the budget still allows a reset: the server drops the remaining body now
+                    rstTimes.addLast(now);
+                    final StreamBinding binding = streams.remove(streamId);
+                    if (binding != null) {
+                        cancelInactivityTimeout(binding);
+                        if (!binding.failed) {
+                            binding.failed = true;
+                            binding.handler.fail(new java.io.IOException("The response was abandoned before its end"));
+                        }
+                    }
+                    connectionHandler.encoder().writeRstStream(ctx(), streamId,
+                            io.netty.handler.codec.http2.Http2Error.CANCEL.code(), ctx().channel().newPromise());
+                    ctx().channel().flush();
+                    closeIfDrained(ctx());
+                } else {
+                    // the budget is spent: the abandoned stream drains deprioritized instead,
+                    // slower than a reset but without the reset storm that would kill the
+                    // connection - the live streams keep their scheduling share
+                    connectionHandler.encoder().writePriority(ctx(), streamId, 0, (short) 1, false,
+                            ctx().channel().newPromise());
+                    ctx().channel().flush();
+                }
             } catch (final RuntimeException e) {
-                // the stream may have closed in the meantime: the priority of a closed stream
-                // is irrelevant, its window settles with its close
+                // the stream may have closed in the meantime: its window settles with its close
             }
         });
     }

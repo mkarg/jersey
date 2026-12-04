@@ -83,9 +83,8 @@ public class NettyInputStream extends InputStream {
 
     /**
      * Sets the callback that is run when the stream is abandoned (the stream is closed before
-     * its end arrived). The callback must deprioritize the HTTP/2 stream, so the server's fair
-     * share scheduling spends the connection window on the live streams while the abandoned
-     * stream drains its remaining body in the background.
+     * its end arrived). The callback must end the stream's competition for the connection: a
+     * reset while the budget allows it, a deprioritized drain beyond it.
      *
      * @param abandonedCallback the callback, or {@code null}.
      */
