@@ -88,6 +88,13 @@ jobs:
           name: soak-stacks
           path: /tmp/soak-stacks.log
           if-no-files-found: ignore
+      - name: Upload the soak report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-report
+          path: connectors/netty-connector/target/surefire-reports/
+          if-no-files-found: ignore
       - name: Soak summary
         if: always()
         run: 'grep -h "SOAK RESULT\|SOAK PROGRESS\|SOAK STALL" connectors/netty-connector/target/surefire-reports/*-output.txt || true'
