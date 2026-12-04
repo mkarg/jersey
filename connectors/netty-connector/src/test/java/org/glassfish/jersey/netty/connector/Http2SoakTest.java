@@ -64,9 +64,9 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
- * The soak of the HTTP/2 connector: sustained mixed load over one shared client, served
- * alternately by two HTTP/2 backends (round robin): the raw Netty HTTP/2 server and the
- * Grizzly HTTP/2 server. The client is validated against more than one implementation of the
+ * The soak of the HTTP/2 connector (the round robin round): sustained mixed load over one
+ * shared client, served alternately by two HTTP/2 backends (round robin): the raw Netty
+ * HTTP/2 server and the Grizzly HTTP/2 server. The client is validated against more than one implementation of the
  * standard, and the two backends are two destinations of the client's pool, so its
  * per-destination isolation (the separate pools, capacity gates and drainings) is exercised
  * too — multiplexed
