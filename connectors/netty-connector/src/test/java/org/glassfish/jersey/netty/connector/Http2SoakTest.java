@@ -38,7 +38,6 @@ import org.glassfish.grizzly.http.server.HttpHandler;
 import org.glassfish.grizzly.http.server.HttpServer;
 import org.glassfish.grizzly.http.server.NetworkListener;
 import org.glassfish.grizzly.http.server.Request;
-import org.glassfish.grizzly.http.server.Response;
 import org.glassfish.grizzly.http2.Http2AddOn;
 
 import io.netty.bootstrap.ServerBootstrap;
@@ -121,7 +120,8 @@ public class Http2SoakTest {
         grizzlyServer.addListener(listener);
         grizzlyServer.getServerConfiguration().addHttpHandler(new HttpHandler() {
             @Override
-            public void service(final Request request, final Response response) throws Exception {
+            public void service(final Request request,
+                    final org.glassfish.grizzly.http.server.Response response) throws Exception {
                 final String uri = request.getRequestURI();
                 if (uri.contains("/redirect")) {
                     response.setStatus(302);
