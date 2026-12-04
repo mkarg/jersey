@@ -309,9 +309,7 @@ public class Http2SoakTest {
             }
             if (path.contains("/large")) {
                 // a multi-MB response, streamed in chunks (the flow control)
-                // the diagnostic shrink: still four times the flow control window, but a
-                // fraction of the wire log volume of the realistic five MB
-                final int total = 256 * 1024;
+                final int total = 5 * 1024 * 1024;
                 final byte[] chunk = new byte[16 * 1024];
                 java.util.Arrays.fill(chunk, (byte) 'a');
                 ctx.write(new DefaultHttp2HeadersFrame(response, false));

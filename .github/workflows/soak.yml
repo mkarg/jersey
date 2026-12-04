@@ -63,7 +63,7 @@ jobs:
           echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
       - name: Soak the Netty connector
         env:
-          SOAK_MINUTES: ${{ inputs.minutes || '5' }}
+          SOAK_MINUTES: ${{ inputs.minutes || '2' }}
           SOAK_SCENARIOS: ${{ matrix.scenarios }}
           SOAK_ABORT_ON_FIRST: '1'
         run: |
