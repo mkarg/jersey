@@ -156,7 +156,7 @@ public class Http2SoakTest {
              @Override
              protected void initChannel(final SocketChannel ch) {
                  acceptedConnections.incrementAndGet();
-                 ch.attr(SERVER_PORT).set(port);
+                 ch.attr(SERVER_PORT).set(nettyPort);
                  ch.pipeline().addLast(
                          Http2FrameCodecBuilder.forServer().build(),
                          new Http2MultiplexHandler(new SoakServerStreamHandler()));
