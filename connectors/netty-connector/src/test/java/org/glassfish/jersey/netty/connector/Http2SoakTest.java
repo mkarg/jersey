@@ -112,6 +112,10 @@ public class Http2SoakTest {
     private void startGrizzlyServer() throws Exception {
         grizzlyServer = new HttpServer();
         final NetworkListener listener = new NetworkListener("soak", "localhost", 0);
+        // the backend must not be the bottleneck of the soak: the handlers run on virtual
+        // threads, so the concurrent requests of the bursts are all served at once
+        listener.getTransport().setWorkerThreadPool(java.util.concurrent.Executors
+                .newVirtualThreadPerTaskExecutor());
         // the HTTP/2 of Grizzly: the cleartext listener serves the prior knowledge of h2c
         listener.registerAddOn(new Http2AddOn());
         grizzlyServer.addListener(listener);
