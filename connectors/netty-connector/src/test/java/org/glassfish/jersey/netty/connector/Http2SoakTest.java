@@ -133,9 +133,6 @@ public class Http2SoakTest {
         final ClientConfig config = new ClientConfig();
         config.connectorProvider(new NettyConnectorProvider());
         config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
-        // the wire log of the abort run is small (the run ends at the first stall), and it
-        // carries the frames of the connection death
-        config.property(NettyClientProperties.LOGGING_ENABLED, Boolean.TRUE);
         final ExecutorService loadPool = Executors.newFixedThreadPool(50);
         // the phase of the current iteration, so the progress watchdog and the stack dumps of the
         // Soak workflow can attribute a stall to its scenario
