@@ -58,7 +58,7 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
- * The soak of the HTTP/2 connector: sustained mixed load over one shared client (the second validation round) — multiplexed
+ * The soak of the HTTP/2 connector: sustained mixed load over one shared client (the budget validation round) — multiplexed
  * bursts of concurrent requests, abandoned large responses (the flow control credit under load),
  * and redirects — for the configured duration, watching the throughput, the error count and the
  * accepted connection count (a leak would grow the latter). It runs only when the duration is
