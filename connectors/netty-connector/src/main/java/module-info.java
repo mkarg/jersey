@@ -35,13 +35,6 @@ module org.glassfish.jersey.netty.connector {
     requires org.glassfish.jersey.core.client;
     requires org.glassfish.jersey.core.server;
 
-    // the tests of this module are compiled into it (no split test module, the test classes
-    // share the module's packages), and the soak test runs against the grizzly HTTP/2 server,
-    // a second implementation of the standard: the grizzly modules are a test scoped
-    // dependency, so the requires is static - the module reads them when they are on the
-    // class path (the tests), and it loads without them otherwise (the production runtime)
-    requires static org.glassfish.grizzly.http.server;
-    requires static org.glassfish.grizzly.http2;
 
     exports org.glassfish.jersey.netty.connector;
     exports org.glassfish.jersey.netty.connector.internal;
