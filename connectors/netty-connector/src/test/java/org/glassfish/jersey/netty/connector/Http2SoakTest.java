@@ -58,7 +58,7 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
- * The soak of the HTTP/2 connector: sustained mixed load over one shared client (the budget validation round) — multiplexed
+ * The soak of the HTTP/2 connector: sustained mixed load over one shared client (the standard validation round) — multiplexed
  * bursts of concurrent requests, abandoned large responses (the flow control credit under load),
  * and redirects — for the configured duration, watching the throughput, the error count and the
  * accepted connection count (a leak would grow the latter). It runs only when the duration is
@@ -269,10 +269,9 @@ public class Http2SoakTest {
                     System.out.printf("SOAK ITERATION %d DONE%n", done);
                 }
                 if (runLarge && abort.get() == null) {
-                    // the abandonment pace: three per second stay deep inside the reset budget
-                    // of the connection (the peer ends the connection after two hundred reset
-                    // frames within thirty seconds - the protocol's rate limit against reset
-                    // storms), so this sustained rate exercises the reset path, not its limit
+                    // the abandonment pace of the realistic scenario: a caller that abandons a
+                    // response typically continues with its work before it abandons the next
+                    // one, so three abandons per second is a sustained aggressive rate
                     try {
                         TimeUnit.MILLISECONDS.sleep(300);
                     } catch (final InterruptedException e) {
