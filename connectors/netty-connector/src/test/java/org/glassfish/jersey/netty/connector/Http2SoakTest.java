@@ -111,6 +111,11 @@ public class Http2SoakTest {
         }
         grizzlyServer = new HttpServer();
         final NetworkListener listener = new NetworkListener("soak", "localhost", grizzlyPort);
+        // the keep alive of the backend must not end the HTTP/1.1 connection of the proof after
+        // a fixed request count (the grizzly default closes it after two hundred fifty six
+        // requests): the proof gives both protocols the same connection budget for the whole
+        // phase, so the one HTTP/1.1 connection has to live as long as the run
+        listener.getKeepAlive().setMaxRequestsCount(Integer.MAX_VALUE);
         // the backend must not be the bottleneck of the soak: the handlers run on virtual
         // threads (through the runtime's executor abstraction, as the grizzly container does),
         // so the concurrent requests of the bursts are all served at once
