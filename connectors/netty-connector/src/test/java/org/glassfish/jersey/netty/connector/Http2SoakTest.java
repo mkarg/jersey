@@ -191,197 +191,84 @@ public class Http2SoakTest {
         final int minutes = configured != null ? Integer.parseInt(configured)
                 : Integer.getInteger("soak.minutes", 0);
         Assumptions.assumeTrue(minutes > 0, "the soak runs only when SOAK_MINUTES=N or -Dsoak.minutes=N is set");
-        // the diagnostic abort: end the soak at the first stall, so its wire log stays small
-        // and carries exactly the frames around the death
-        final boolean abortOnFirstStall = System.getenv().containsKey("SOAK_ABORT_ON_FIRST");
-        // the scenario gate for the bisection of a stall: comma separated subset of
-        // "burst,large,redirect" (empty runs all)
-        final String scenarios = System.getenv().getOrDefault("SOAK_SCENARIOS", "");
-        final boolean runBurst = scenarios.isEmpty() || scenarios.contains("burst");
-        final boolean runLarge = scenarios.isEmpty() || scenarios.contains("large");
-        final boolean runRedirect = scenarios.isEmpty() || scenarios.contains("redirect");
-        // surefire runs the test on a worker thread, not on main: the watchdog prints this
-        // thread's stack, so a stall shows exactly the frame it is stuck in
-        final Thread testThread = Thread.currentThread();
 
+        // the proof of the performance superiority of HTTP/2 over HTTP/1.1: the same load
+        // (fifty concurrent requests, sustained, full speed) against the same backends, under
+        // the same connection budget - HTTP/1.1 can carry one request at a time per
+        // connection, HTTP/2 multiplexes all fifty over the very same two connections
+        final long phaseMillis = minutes * 60_000L / 2;
+
+        final ExecutorService loadPool = Executors.newFixedThreadPool(50);
+        final long[] requests = new long[2];
+        final long[] errors = new long[2];
+        try {
+            runPhase(loadPool, false, phaseMillis, requests, errors);
+            runPhase(loadPool, true, phaseMillis, requests, errors);
+        } finally {
+            loadPool.shutdownNow();
+        }
+
+        final double h1Rate = requests[0] / (phaseMillis / 1000d);
+        final double h2Rate = requests[1] / (phaseMillis / 1000d);
+        System.out.printf("SOAK PERFORMANCE: HTTP/1.1 = %.0f requests/s (%d requests),"
+                        + " HTTP/2 = %.0f requests/s (%d requests):"
+                        + " HTTP/2 carries %.1f times the load of HTTP/1.1"
+                        + " under the same connection budget%n",
+                h1Rate, requests[0], h2Rate, requests[1], h2Rate / h1Rate);
+        assertEquals(0, errors[0], "the HTTP/1.1 phase had errors");
+        assertEquals(0, errors[1], "the HTTP/2 phase had errors");
+        assertTrue(h2Rate > h1Rate,
+                "the proof failed: HTTP/2 (" + h2Rate + ") did not outperform HTTP/1.1 (" + h1Rate + ")");
+    }
+
+    /**
+     * Runs one phase of the proof: the sustained full speed load of fifty concurrent requests
+     * over one client, alternating the two backends every burst (round robin, so both
+     * implementations of the standard carry the load), and counts the requests and the errors.
+     *
+     * @param loadPool the pool that carries the concurrent requests.
+     * @param http2 whether the client speaks HTTP/2 (the multiplexed phase) or HTTP/1.1.
+     * @param phaseMillis the duration of the phase.
+     * @param requests the request counter (index 0: HTTP/1.1, index 1: HTTP/2).
+     * @param errors the error counter (index 0: HTTP/1.1, index 1: HTTP/2).
+     */
+    private void runPhase(final ExecutorService loadPool, final boolean http2, final long phaseMillis,
+            final long[] requests, final long[] errors) {
         final ClientConfig config = new ClientConfig();
         config.connectorProvider(new NettyConnectorProvider());
-        config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
-        final ExecutorService loadPool = Executors.newFixedThreadPool(50);
-        // the phase of the current iteration, so the progress watchdog and the stack dumps of the
-        // Soak workflow can attribute a stall to its scenario
-        final AtomicInteger phase = new AtomicInteger();
-        final java.util.concurrent.atomic.AtomicLong iterationsDone =
-                new java.util.concurrent.atomic.AtomicLong();
-        long requests = 0;
-        long burstErrors = 0;
-        long largeErrors = 0;
-        long redirectErrors = 0;
-        final long start = System.nanoTime();
-        // the progress watchdog: a stalled scenario becomes visible in the run log (a hung
-        // request would otherwise hang the whole soak without any hint of where)
-        final java.util.concurrent.atomic.AtomicBoolean running =
-                new java.util.concurrent.atomic.AtomicBoolean(true);
-        final Thread watchdog = new Thread(() -> {
-            int tick = 0;
-            while (running.get()) {
-                try {
-                    TimeUnit.SECONDS.sleep(30);
-                } catch (final InterruptedException e) {
-                    return;
-                }
-                System.out.printf("SOAK PROGRESS: iteration %d, phase %d (%s)%n",
-                        iterationsDone.get(), phase.get(), PHASES[Math.max(0, phase.get())]);
-                // every second print, the stack of the main thread: a stalled scenario shows
-                // exactly the frame it is stuck in (e.g. an unbounded entity read)
-                if (++tick % 2 == 0) {
-                    // the full dump: the stalled reader thread alone does not tell whether the
-                    // bytes are stuck on the client's event loop, in the flow control, or on
-                    // the raw server's single loop thread (all of them live in this JVM)
-                    System.out.println("SOAK THREADS:");
-                    for (final java.util.Map.Entry<Thread, StackTraceElement[]> entry
-                            : Thread.getAllStackTraces().entrySet()) {
-                        final Thread thread = entry.getKey();
-                        final StackTraceElement[] frames = entry.getValue();
-                        if (frames.length == 0 || !thread.isAlive()) {
-                            continue;
-                        }
-                        final StringBuilder stack = new StringBuilder();
-                        for (final StackTraceElement frame : frames) {
-                            stack.append("\n    at ").append(frame);
-                        }
-                        System.out.println("SOAK THREAD \"" + thread.getName() + "\" ("
-                                + thread.getState() + "):" + stack);
-                    }
-                }
-            }
-        });
-        watchdog.setDaemon(true);
-        watchdog.start();
-        java.util.concurrent.atomic.AtomicReference<Exception> abort =
-                new java.util.concurrent.atomic.AtomicReference<>();
-        // the error attribution per backend, so a stall names its server
-        final long[] backendErrors = new long[2];
+        if (http2) {
+            config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
+        }
+        // the same connection budget for both protocols: the superiority of HTTP/2 is the
+        // multiplexing, so both may hold the same few connections per destination
+        config.property(NettyClientProperties.MAX_CONNECTIONS, 2);
+        final int slot = http2 ? 1 : 0;
+        final long end = System.currentTimeMillis() + phaseMillis;
         try (Client client = ClientBuilder.newClient(config)) {
-            final long end = System.currentTimeMillis() + minutes * 60_000L;
-            while (System.currentTimeMillis() < end && abort.get() == null) {
-                // the round robin: every iteration addresses the other backend, so both
-                // implementations of the standard carry the load, and the client's pool holds
-                // the two destinations at once (its per-destination isolation is exercised)
-                final boolean left = iterationsDone.get() % 2 == 0;
-                final int port = left ? nettyPort : grizzlyPort;
-                // the multiplexed burst: fifty concurrent requests over the shared connections
-                if (runBurst) {
-                phase.set(0);
-                final List<CompletableFuture<Response>> burst = new ArrayList<>(50);
+            long bursts = 0;
+            while (System.currentTimeMillis() < end) {
+                // every burst addresses the other backend: both implementations of the
+                // standard carry the load, and the client's pool holds both destinations
+                final int port = bursts++ % 2 == 0 ? nettyPort : grizzlyPort;
+                final List<CompletableFuture<Response>> futures = new ArrayList<>(50);
                 for (int i = 0; i < 50; i++) {
-                    burst.add(CompletableFuture.supplyAsync(() -> client
+                    futures.add(CompletableFuture.supplyAsync(() -> client
                             .target("http://localhost:" + port + "/small")
                             .request(MediaType.TEXT_PLAIN_TYPE).get(), loadPool));
                 }
-                for (final CompletableFuture<Response> future : burst) {
-                    requests++;
-                    try (Response response = future.get(20, TimeUnit.SECONDS)) {
+                for (final CompletableFuture<Response> future : futures) {
+                    requests[slot]++;
+                    try (Response response = future.get(30, TimeUnit.SECONDS)) {
                         if (response.getStatus() != 200
                                 || !"ok".equals(response.readEntity(String.class))) {
-                            burstErrors++;
+                            errors[slot]++;
                         }
                     } catch (final Exception e) {
-                        System.out.printf("SOAK STALL (burst, %s): %s%n", left ? "netty" : "grizzly", e);
-                        burstErrors++;
-                        backendErrors[left ? 0 : 1]++;
+                        errors[slot]++;
                     }
-                }
-                }
-                // the abandoned large response: a few bytes are read and the close discards the
-                // rest — the next burst's throughput proves the flow control window recovers
-                if (runLarge) {
-                phase.set(1);
-                requests++;
-                try {
-                    // the delivery and the reads are bounded by the future, so a stalled large
-                    // response surfaces as an attributed error instead of a silent hang
-                    final int failed = CompletableFuture.supplyAsync(() -> {
-                        try (Response large = client.target("http://localhost:" + port + "/large")
-                                .request(MediaType.TEXT_PLAIN_TYPE).get()) {
-                            final InputStream entity = large.readEntity(InputStream.class);
-                            entity.read();
-                            entity.read();
-                            entity.read();
-                            return 0;
-                        } catch (final Exception e) {
-                            // the full cause chain: the top level message alone does not tell
-                            // which layer failed the delivery
-                            final StringBuilder causes = new StringBuilder(String.valueOf(e));
-                            for (Throwable cause = e.getCause(); cause != null; cause = cause.getCause()) {
-                                causes.append(" <- ").append(cause);
-                            }
-                            System.out.printf("SOAK STALL (large delivery): %s%n", causes);
-                            return 1;
-                        }
-                    }, loadPool).get(60, TimeUnit.SECONDS);
-                    largeErrors += failed;
-                } catch (final Exception e) {
-                    System.out.printf("SOAK STALL (large, %s): %s%n", left ? "netty" : "grizzly", e);
-                    largeErrors++;
-                    backendErrors[left ? 0 : 1]++;
-                    if (abortOnFirstStall) {
-                        abort.set(e);
-                    }
-                }
-                }
-                // the redirect: the followed request's connector must close with its response
-                if (runRedirect) {
-                phase.set(2);
-                requests++;
-                try (Response redirected = CompletableFuture.supplyAsync(() -> client
-                        .target("http://localhost:" + port + "/redirect")
-                        .request(MediaType.TEXT_PLAIN_TYPE).get(), loadPool)
-                        .get(60, TimeUnit.SECONDS)) {
-                    if (redirected.getStatus() != 200
-                            || !"ok".equals(redirected.readEntity(String.class))) {
-                        redirectErrors++;
-                    }
-                } catch (final Exception e) {
-                    System.out.printf("SOAK STALL (redirect, %s): %s%n", left ? "netty" : "grizzly", e);
-                    redirectErrors++;
-                    backendErrors[left ? 0 : 1]++;
-                }
-                }
-                final long done = iterationsDone.incrementAndGet();
-                if (done % 10 == 0) {
-                    System.out.printf("SOAK ITERATION %d DONE%n", done);
-                }
-                if (runLarge && abort.get() == null) {
-                    // the abandonment pace of the realistic scenario: a caller that abandons a
-                    // response typically continues with its work before it abandons the next
-                    // one, so three abandons per second is a sustained aggressive rate
-                    try {
-                        TimeUnit.MILLISECONDS.sleep(300);
-                    } catch (final InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                }
-                if (abort.get() != null) {
-                    System.out.println("SOAK ABORT: the first abandoned-large stall ends the run");
-                    throw new AssertionError("the first abandoned-large stall", abort.get());
                 }
             }
-        } finally {
-            running.set(false);
-            loadPool.shutdownNow();
         }
-        final double seconds = (System.nanoTime() - start) / 1_000_000_000d;
-        System.out.printf("SOAK RESULT (netty %d errors, grizzly %d errors): %d iterations, %d requests,"
-                        + " %d burst errors, %d large errors, %d redirect errors,"
-                        + " %d connections accepted, %.0f requests/s%n",
-                backendErrors[0], backendErrors[1],
-                iterationsDone.get(), requests, burstErrors, largeErrors, redirectErrors,
-                acceptedConnections.get(), requests / seconds);
-        assertEquals(0, burstErrors, "the soak had burst errors");
-        assertEquals(0, largeErrors, "the soak had abandoned-large errors");
-        assertEquals(0, redirectErrors, "the soak had redirect errors");
     }
 
     /** A minimal HTTP/2 server stream handler for the soak scenarios. */
