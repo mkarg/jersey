@@ -283,6 +283,19 @@ public class Http2SoakTest {
         final int slot = http2 ? 1 : 0;
         final long end = System.currentTimeMillis() + phaseMillis;
         try (Client client = ClientBuilder.newClient(config)) {
+            // the warm up of the phase: the very first request of a fresh client builds up its
+            // connections and its just in time code, and the first request of a client that
+            // follows another one in the same run even races its predecessor's teardown - the
+            // benchmark measures the sustained state, not the build up
+            for (int i = 0; i < 2; i++) {
+                try {
+                    client.target("http://localhost:" + nettyPort + "/small")
+                            .request(MediaType.TEXT_PLAIN_TYPE).get().close();
+                } catch (final Exception e) {
+                    // the build up may race the teardown of the previous phase; the measurement
+                    // starts once the client stands
+                }
+            }
             long bursts = 0;
             while (System.currentTimeMillis() < end) {
                 // every burst addresses the other backend: both implementations of the
