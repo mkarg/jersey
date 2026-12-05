@@ -274,6 +274,11 @@ public class Http2SoakTest {
                             errors[slot]++;
                         }
                     } catch (final Exception e) {
+                        if (errors[slot] == 0) {
+                            // the first error of a phase names its cause, so the phase's error
+                            // rate has an attribution without flooding the log
+                            e.printStackTrace();
+                        }
                         errors[slot]++;
                     }
                 }
