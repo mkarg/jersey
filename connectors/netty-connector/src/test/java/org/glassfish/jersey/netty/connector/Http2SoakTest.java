@@ -145,6 +145,10 @@ public class Http2SoakTest {
     private void startNettyServer() throws Exception {
         serverGroup = new NioEventLoopGroup(1);
         final ServerBootstrap b = new ServerBootstrap();
+        // the backlog of the raw server: HTTP/1.1 answers the concurrent load of the proof
+        // with one connection per request (its nature), and that storm must not be rejected
+        // by the listen backlog - the proof measures the throughput difference, not errors
+        b.option(io.netty.channel.ChannelOption.SO_BACKLOG, 8192);
         b.group(serverGroup)
          .channel(NioServerSocketChannel.class)
          .childHandler(new ChannelInitializer<SocketChannel>() {
