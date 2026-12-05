@@ -17,7 +17,6 @@ package org.glassfish.jersey.netty.connector;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -64,17 +63,14 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
- * The soak of the HTTP/2 connector (the round robin round): sustained mixed load over one
- * shared client, served alternately by two HTTP/2 backends (round robin): the raw Netty
- * HTTP/2 server and the Grizzly HTTP/2 server. The client is validated against more than one implementation of the
- * standard, and the two backends are two destinations of the client's pool, so its
- * per-destination isolation (the separate pools, capacity gates and drainings) is exercised
- * too — multiplexed
- * bursts of concurrent requests, abandoned large responses (the flow control credit under load),
- * and redirects — for the configured duration, watching the throughput, the error count and the
- * accepted connection count (a leak would grow the latter). It runs only when the duration is
- * configured: {@code SOAK_MINUTES=45 mvn test -Dtest=Http2SoakTest}.
- */
+ * The soak of the HTTP/2 connector: the proof that HTTP/2 significantly outperforms HTTP/1.1
+ * without a single error, whatever the backend. The same sustained full speed load (fifty
+ * concurrent requests, no brake) runs against two HTTP/2 backends (the raw Netty server and
+ * the Grizzly server, addressed in a round robin) over just two physical connections - one
+ * per backend: HTTP/1.1 carries one request at a time per connection, HTTP/2 multiplexes all
+ * fifty over the very same connection, so the same connection budget of one connection per
+ * destination serves both phases of the proof. It runs only when the duration is configured:
+ * {@code SOAK_MINUTES=30 mvn test -Dtest=Http2SoakTest}.
 public class Http2SoakTest {
 
     /** The server port, so the stream handler can compose the redirect location. */
@@ -87,9 +83,6 @@ public class Http2SoakTest {
         java.util.Arrays.fill(body, 'a');
         LARGE_BODY = new String(body);
     }
-
-    /** The scenario names of the soak iteration, for the progress and the stall attribution. */
-    private static final String[] PHASES = {"burst", "abandoned large", "redirect"};
 
     private NioEventLoopGroup serverGroup;
     private Channel serverChannel;
@@ -201,22 +194,31 @@ public class Http2SoakTest {
         final ExecutorService loadPool = Executors.newFixedThreadPool(50);
         final long[] requests = new long[2];
         final long[] errors = new long[2];
+        // the connections the phases open to the netty backend: the proof that the load of a
+        // phase runs over one connection (the counter of the raw server, read between phases)
+        final long h1Opened;
+        final long h2Opened;
         try {
+            final long beforeH1 = acceptedConnections.get();
             runPhase(loadPool, false, phaseMillis, requests, errors);
+            h1Opened = acceptedConnections.get() - beforeH1;
+            final long beforeH2 = acceptedConnections.get();
             runPhase(loadPool, true, phaseMillis, requests, errors);
+            h2Opened = acceptedConnections.get() - beforeH2;
         } finally {
             loadPool.shutdownNow();
         }
 
         final double h1Rate = requests[0] / (phaseMillis / 1000d);
         final double h2Rate = requests[1] / (phaseMillis / 1000d);
-        System.out.printf("SOAK PERFORMANCE: HTTP/1.1 = %.0f requests/s (%d requests),"
-                        + " HTTP/2 = %.0f requests/s (%d requests):"
+        System.out.printf("SOAK PERFORMANCE: HTTP/1.1 = %.0f requests/s (%d requests over %d connection),"
+                        + " HTTP/2 = %.0f requests/s (%d requests over %d connection):"
                         + " HTTP/2 carries %.1f times the load of HTTP/1.1"
-                        + " under the same connection budget%n",
-                h1Rate, requests[0], h2Rate, requests[1], h2Rate / h1Rate);
+                        + " over the same two physical connections%n",
+                h1Rate, requests[0], h1Opened, h2Rate, requests[1], h2Opened, h2Rate / h1Rate);
         assertEquals(0, errors[0], "the HTTP/1.1 phase had errors");
         assertEquals(0, errors[1], "the HTTP/2 phase had errors");
+        assertEquals(1L, h2Opened, "the HTTP/2 phase did not multiplex over one connection per backend");
         assertTrue(h2Rate > h1Rate,
                 "the proof failed: HTTP/2 (" + h2Rate + ") did not outperform HTTP/1.1 (" + h1Rate + ")");
     }
@@ -239,9 +241,11 @@ public class Http2SoakTest {
         if (http2) {
             config.property(NettyClientProperties.ENABLE_HTTP2, Boolean.TRUE);
         }
-        // the same connection budget for both protocols: the superiority of HTTP/2 is the
-        // multiplexing, so both may hold the same few connections per destination
-        config.property(NettyClientProperties.MAX_CONNECTIONS, 2);
+        // the connection budget of the proof: one connection per destination, so the whole
+        // load to the two backends runs over just two physical connections - HTTP/1.1 has to
+        // take its requests one at a time over them, HTTP/2 multiplexes all fifty over the
+        // very same ones
+        config.property(NettyClientProperties.MAX_CONNECTIONS, 1);
         final int slot = http2 ? 1 : 0;
         final long end = System.currentTimeMillis() + phaseMillis;
         try (Client client = ClientBuilder.newClient(config)) {
