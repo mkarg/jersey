@@ -119,6 +119,15 @@ class NettyConnector implements Connector {
     final EventLoopGroup group;
     final Client client;
     final HashMap<String, ArrayList<Channel>> connections = new HashMap<>();
+
+    /**
+     * The multiplexed connections that a request is opening right now, per pool partition:
+     * the concurrent requests of a cold pool wait for the one connection the first request
+     * opens (they multiplex their streams onto it once it joins the pool) instead of opening
+     * one connection each - a burst of concurrent requests must not tear a connection storm
+     * into a destination that multiplexes everything over one connection anyway.
+     */
+    final HashMap<String, java.util.concurrent.CompletableFuture<Channel>> connectingPools = new HashMap<>();
     final NettyConnectorProvider.Config.RW clientConfiguration;
 
     private static final LazyValue<String> NETTY_VERSION = Values.lazy(
@@ -276,7 +285,10 @@ class NettyConnector implements Connector {
             // connections, so a channel that still accepts a stream is used as it is (it stays in
             // the pool for the other concurrent requests), and the request head is written right
             // within the stream binding
+            java.util.concurrent.CompletableFuture<Channel> pendingConnect = null;
+            boolean connectOpener = false;
             if (multiplexed) {
+                while (true) {
                 final java.util.List<Channel> candidates;
                 synchronized (conns) {
                     candidates = new java.util.ArrayList<>(conns);
@@ -313,7 +325,32 @@ class NettyConnector implements Connector {
                         return;
                     }
                 }
-                // no shared channel accepts a stream anymore: a new connection is opened below
+                // no shared channel accepts a stream anymore: the connection coalescing - the
+                // first request registers the connection it is about to open, and the concurrent
+                // requests wait for it (they multiplex onto it once it joined the pool) instead
+                // of tearing one connection each into the destination
+                synchronized (connectingPools) {
+                    pendingConnect = connectingPools.get(poolKey);
+                    if (pendingConnect == null) {
+                        pendingConnect = new java.util.concurrent.CompletableFuture<>();
+                        connectingPools.put(poolKey, pendingConnect);
+                        connectOpener = true;
+                    }
+                }
+                if (connectOpener) {
+                    break;
+                }
+                try {
+                    // bounded by the connect timeout: the opening request completes or fails
+                    // the pending connection with its own connect, so the wait cannot hang
+                    pendingConnect.get(requestConfiguration.connectTimeout() > 0
+                            ? requestConfiguration.connectTimeout() : Integer.MAX_VALUE,
+                            java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (final java.util.concurrent.ExecutionException
+                        | java.util.concurrent.TimeoutException | InterruptedException e) {
+                    // the opening request failed: the next round makes us the opener
+                }
+                }
             }
 
             Channel chan = null;
@@ -518,6 +555,14 @@ class NettyConnector implements Connector {
                 try {
                     chan = b.connect(host, port).sync().channel();
                 } catch (Exception e) {
+                    if (pendingConnect != null) {
+                        synchronized (connectingPools) {
+                            if (connectingPools.get(poolKey) == pendingConnect) {
+                                connectingPools.remove(poolKey);
+                            }
+                        }
+                        pendingConnect.completeExceptionally(e);
+                    }
                     responseAvailable.completeExceptionally(e);
                     return;
                 }
@@ -540,6 +585,14 @@ class NettyConnector implements Connector {
                             ? requestConfiguration.connectTimeout() : Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
                 } catch (ExecutionException | TimeoutException | InterruptedException e) {
                     ch.close();
+                    if (pendingConnect != null) {
+                        synchronized (connectingPools) {
+                            if (connectingPools.get(poolKey) == pendingConnect) {
+                                connectingPools.remove(poolKey);
+                            }
+                        }
+                        pendingConnect.completeExceptionally(e);
+                    }
                     responseAvailable.completeExceptionally(
                             new ProcessingException(LocalizationMessages.HTTP_2_NEGOTIATION_FAILED(e.getCause()), e));
                     return;
@@ -561,6 +614,18 @@ class NettyConnector implements Connector {
                     // admission limits and the idle pruning apply (the pruning defers the close of
                     // a connection that still carries active streams)
                     addPooledHttp2(ch, connections, poolKey, requestConfiguration, responseDone);
+                    // the coalesced requests may multiplex onto the fresh connection now: the
+                    // pending is dropped from the registry first, so a later cold burst opens a
+                    // fresh connection instead of waiting on this completed one
+                    if (pendingConnect != null) {
+                        synchronized (connectingPools) {
+                            if (connectingPools.get(poolKey) == pendingConnect) {
+                                connectingPools.remove(poolKey);
+                            }
+                        }
+                        pendingConnect.complete(ch);
+                        pendingConnect = null;
+                    }
                 }
                 // the request handler is not installed into the pipeline: the stream router of the
                 // multiplexed connection dispatches the response parts to it (the shared connection
