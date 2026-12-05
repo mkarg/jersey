@@ -32,6 +32,10 @@ on:
       - "connectors/netty-connector/src/test/java/module-info.java"
       - "connectors/netty-connector/src/main/java/module-info.java"
       - "connectors/netty-connector/pom.xml"
+      - "connectors/netty-connector/src/main/java/org/glassfish/jersey/netty/connector/NettyConnector.java"
+      - "connectors/netty-connector/src/main/java/org/glassfish/jersey/netty/connector/Http2MultiplexHandler.java"
+      - "connectors/netty-connector/src/main/java/org/glassfish/jersey/netty/connector/JerseyClientHandler.java"
+      - "connectors/netty-connector/src/main/java/org/glassfish/jersey/netty/connector/internal/NettyInputStream.java"
 
 env:
   JAVA_VERSION: '21'
