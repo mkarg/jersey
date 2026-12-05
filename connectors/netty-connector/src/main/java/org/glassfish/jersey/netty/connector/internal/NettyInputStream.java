@@ -36,6 +36,19 @@ public class NettyInputStream extends InputStream {
     private volatile boolean end = false;
     private Throwable cause;
 
+    /**
+     * Notified about the number of bytes consumed by the reader, so the producer can pace itself (the
+     * HTTP/2 flow control defers the window updates until the reader consumed the bytes). Invoked on
+     * the reader thread, so the implementation must hop to its own thread as needed.
+     */
+    public interface ConsumedCallback {
+
+        /**
+         * @param consumed the number of bytes the reader consumed.
+         */
+        void onConsumed(int consumed);
+    }
+
     private final ArrayDeque<ByteBuf> isList;
     private ByteBuf current;
     private ByteBuffer buffer;
@@ -43,8 +56,40 @@ public class NettyInputStream extends InputStream {
     private byte[] ONE_BYTE;
     private boolean reading;
 
+    private ConsumedCallback consumedCallback;
+
+    /** Signals that the stream was abandoned before its end (close without the full body). */
+    private Runnable abandonedCallback;
+
+    /** The size of {@link #current} when it was taken from the queue. */
+    private int currentSize;
+    /** The number of bytes of {@link #current} already reported as consumed. */
+    private int reportedForCurrent;
+
     public NettyInputStream() {
         this.isList = new ArrayDeque<>();
+    }
+
+    /**
+     * Sets the consumed-bytes notification, or {@code null} for no notification. The number of the
+     * reported bytes always matches the published byte counts, i.e. the notifications of a fully
+     * consumed stream add up to exactly the number of the published bytes.
+     *
+     * @param consumedCallback the callback, or {@code null}.
+     */
+    public void setConsumedCallback(ConsumedCallback consumedCallback) {
+        this.consumedCallback = consumedCallback;
+    }
+
+    /**
+     * Sets the callback that is run when the stream is abandoned (the stream is closed before
+     * its end arrived). The callback must cancel the HTTP/2 stream, so the peer stops the
+     * delivery of the remaining body (the standard's answer to the lost interest of the caller).
+     *
+     * @param abandonedCallback the callback, or {@code null}.
+     */
+    public void setAbandonedCallback(Runnable abandonedCallback) {
+        this.abandonedCallback = abandonedCallback;
     }
 
     @Override
@@ -66,6 +111,7 @@ public class NettyInputStream extends InputStream {
           len = rem;
        }
        buffer.get(b, off, len);
+       reportConsumed();
        if (rem == len) {
           releaseByteBuf();
        }
@@ -89,9 +135,24 @@ public class NettyInputStream extends InputStream {
     @Override
     public void close() {
 
+        // the current buffer is discarded without being read to its end: its unread bytes are
+        // credited to the flow control now (releaseByteBuf below clears the counters, so the
+        // remainder has to be reported before), otherwise the shared connection window of the
+        // multiplexed HTTP/2 would never be updated for them
+        reportConsumed(current == null || buffer == null ? 0 : currentSize - buffer.remaining() - reportedForCurrent);
+
+        // the stream is abandoned while it is still open (its end has not arrived): the caller
+        // is no longer interested in the remaining body, so the stream is cancelled (the close
+        // keeps the credit of the bytes it did read, as usual)
+        final boolean abandoned = !end && abandonedCallback != null;
+
         releaseByteBuf();
 
         cleanup(true);
+
+        if (abandoned) {
+            abandonedCallback.run();
+        }
     }
 
     private void releaseByteBuf() {
@@ -101,6 +162,8 @@ public class NettyInputStream extends InputStream {
 
         current = null;
         buffer = null;
+        currentSize = 0;
+        reportedForCurrent = 0;
     }
 
     protected synchronized ByteBuffer awaitNext() {
@@ -119,6 +182,8 @@ public class NettyInputStream extends InputStream {
        }
 
        current = isList.poll();
+       currentSize = current.readableBytes();
+       reportedForCurrent = 0;
        return current.nioBuffer().asReadOnlyBuffer();
     }
 
@@ -130,8 +195,13 @@ public class NettyInputStream extends InputStream {
     protected synchronized void cleanup(boolean drain) {
        if (drain) {
           while (!isList.isEmpty()) {
-             isList.poll().release();
+             final ByteBuf discarded = isList.poll();
+             reportConsumed(discarded.readableBytes());
+             discarded.release();
           }
+          // the partially consumed current buffer is discarded too: its remaining bytes count as
+          // consumed as well, so the pending window updates can be flushed
+          reportConsumed(current == null ? 0 : currentSize - buffer.remaining() - reportedForCurrent);
        }
 
        end = true;
@@ -148,6 +218,9 @@ public class NettyInputStream extends InputStream {
 
     public synchronized void publish(ByteBuf content) {
        if (end || content.nioBuffer().remaining() == 0) {
+          // the discarded bytes are credited to the flow control too, otherwise the shared
+          // connection window of the multiplexed HTTP/2 would never be updated for them
+          reportConsumed(content.readableBytes());
           content.release();
           return;
        }
@@ -156,6 +229,33 @@ public class NettyInputStream extends InputStream {
        if (reading) {
           notifyAll();
        }
+    }
+
+    /**
+     * Reports the bytes of the current buffer the reader consumed so far.
+     */
+    private void reportConsumed() {
+       if (buffer == null) {
+          return;
+       }
+       reportConsumed(currentSize - buffer.remaining() - reportedForCurrent);
+    }
+
+    /**
+     * Reports the given number of the consumed bytes to the callback, if one is set.
+     *
+     * @param consumed the number of consumed bytes, possibly zero or negative when called
+     * repeatedly (only the increments are reported).
+     */
+    private void reportConsumed(int consumed) {
+       if (consumed <= 0 || consumedCallback == null) {
+          if (consumed > 0) {
+              reportedForCurrent += consumed;
+          }
+          return;
+       }
+       reportedForCurrent += consumed;
+       consumedCallback.onConsumed(consumed);
     }
 
     public void clear() {

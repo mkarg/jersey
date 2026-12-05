@@ -17,6 +17,14 @@ on: [pull_request, push]
 env:
   JAVA_VERSION: '21'
   JAVA_DISTRO: 'temurin'
+  MAVEN_VERSION: '3.9.16'
+  # Maven Central (Sonatype) intermittently throttles GitHub-hosted runners' IP pool with
+  # HTTP 429 (Too Many Requests), which fails the build on the very first artifact fetch
+  # (the ee4j parent POM) before any compilation starts. The bundled Maven Resolver
+  # (1.9.16+) treats 429 and 503 as retryable "too many requests" responses and honors
+  # the Retry-After header while backing off; the default of 2 retries is too small to
+  # outlast a throttling wave, so it is raised for all Maven invocations of this workflow.
+  MAVEN_ARGS: '-Daether.connector.http.retryHandler.count=10'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -34,6 +42,12 @@ jobs:
           distribution: ${{ env.JAVA_DISTRO }}
           java-version: ${{ env.JAVA_VERSION }}
           cache: maven
+      - name: Set up Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/maven"
+          curl -sSfL https://archive.apache.org/dist/maven/maven-3/${{ env.MAVEN_VERSION }}/binaries/apache-maven-${{ env.MAVEN_VERSION }}-bin.tar.gz \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/maven"
+          echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
       - name: Checkstyle
         run: etc/scripts/checkstyle.sh
       - name: Upload checkstyle info
@@ -53,6 +67,12 @@ jobs:
           distribution: ${{ env.JAVA_DISTRO }}
           java-version: ${{ env.JAVA_VERSION }}
           cache: maven
+      - name: Set up Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/maven"
+          curl -sSfL https://archive.apache.org/dist/maven/maven-3/${{ env.MAVEN_VERSION }}/binaries/apache-maven-${{ env.MAVEN_VERSION }}-bin.tar.gz \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/maven"
+          echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
       - name: Build JDK21+ required modules
         run: mvn -B -U -V clean install -DskipTests -pl :jersey-helidon-connector -am
       - name: Build ApiDocs
@@ -68,5 +88,11 @@ jobs:
           distribution: ${{ env.JAVA_DISTRO }}
           java-version: ${{ env.JAVA_VERSION }}
           cache: maven
+      - name: Set up Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/maven"
+          curl -sSfL https://archive.apache.org/dist/maven/maven-3/${{ env.MAVEN_VERSION }}/binaries/apache-maven-${{ env.MAVEN_VERSION }}-bin.tar.gz \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/maven"
+          echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
       - name: Test archetypes
         run: etc/scripts/test-archetypes.sh
