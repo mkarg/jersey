@@ -66,7 +66,7 @@ jobs:
           echo "$RUNNER_TEMP/maven/bin" >> "$GITHUB_PATH"
       - name: Soak the Netty connector
         env:
-          SOAK_MINUTES: ${{ inputs.minutes || '2' }}
+          SOAK_MINUTES: ${{ inputs.minutes || '30' }}
         run: |
           # the thread dump monitor: a dump of every JVM every thirty seconds, so a stalled
           # scenario shows exactly where its threads are stuck (jps lists the surefire fork)
