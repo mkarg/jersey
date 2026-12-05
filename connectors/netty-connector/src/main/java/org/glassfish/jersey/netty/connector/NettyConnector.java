@@ -704,6 +704,11 @@ class NettyConnector implements Connector {
 
             if (!isHttp2) {
             responseDone.whenComplete((_r, th) -> {
+               // the release of the borrow happens in the finally of this block: the returning
+               // of the connection (its pooling or its close) must be visible to the waiter
+               // that wakes up, otherwise it finds an empty pool and opens a connection of its
+               // own (a connection creep under a sustained concurrent load)
+               try {
                ch.pipeline().remove(READ_TIMEOUT_HANDLER);
                ch.pipeline().remove(clientHandler);
 
