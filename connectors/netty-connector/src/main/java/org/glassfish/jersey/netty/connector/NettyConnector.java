@@ -128,6 +128,16 @@ class NettyConnector implements Connector {
      * into a destination that multiplexes everything over one connection anyway.
      */
     final HashMap<String, java.util.concurrent.CompletableFuture<Channel>> connectingPools = new HashMap<>();
+
+    /**
+     * The borrowing limits per pool partition: the maximal number of connections of a
+     * destination counts the borrowed ones, not only the idle ones - a concurrent load that
+     * exceeds the limit waits for a connection to be returned, as the system property
+     * {@code http.maxConnections} of the runtime queues it, instead of tearing a connection
+     * storm into the destination. The multiplexed HTTP/2 connections are not limited by this
+     * gate (they multiplex the streams of all concurrent requests over one connection).
+     */
+    final HashMap<String, java.util.concurrent.Semaphore> borrowLimits = new HashMap<>();
     final NettyConnectorProvider.Config.RW clientConfiguration;
 
     private static final LazyValue<String> NETTY_VERSION = Values.lazy(
@@ -353,6 +363,29 @@ class NettyConnector implements Connector {
                 }
             }
 
+            // the borrowing limit of the destination: the not multiplexed requests borrow
+            // their connection exclusively, so the maximal number of connections bounds them -
+            // the requests beyond the limit wait for a connection to be returned, they must not
+            // open a connection of their own (the runtime's http.maxConnections queues the
+            // very same way)
+            java.util.concurrent.Semaphore borrowLimit = null;
+            if (!multiplexed && requestConfiguration.maxPoolSize.get() > 0) {
+                synchronized (borrowLimits) {
+                    borrowLimit = borrowLimits.get(poolKey);
+                    if (borrowLimit == null) {
+                        borrowLimit = new java.util.concurrent.Semaphore(requestConfiguration.maxPoolSize.get());
+                        borrowLimits.put(poolKey, borrowLimit);
+                    }
+                }
+                try {
+                    borrowLimit.acquire();
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    responseAvailable.completeExceptionally(e);
+                    return;
+                }
+            }
+
             Channel chan = null;
             synchronized (conns) {
                final java.util.List<Channel> skippedShared = new java.util.ArrayList<>();
@@ -555,6 +588,9 @@ class NettyConnector implements Connector {
                 try {
                     chan = b.connect(host, port).sync().channel();
                 } catch (Exception e) {
+                    if (borrowLimit != null) {
+                        borrowLimit.release();
+                    }
                     if (pendingConnect != null) {
                         synchronized (connectingPools) {
                             if (connectingPools.get(poolKey) == pendingConnect) {
@@ -585,6 +621,9 @@ class NettyConnector implements Connector {
                             ? requestConfiguration.connectTimeout() : Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
                 } catch (ExecutionException | TimeoutException | InterruptedException e) {
                     ch.close();
+                    if (borrowLimit != null) {
+                        borrowLimit.release();
+                    }
                     if (pendingConnect != null) {
                         synchronized (connectingPools) {
                             if (connectingPools.get(poolKey) == pendingConnect) {
@@ -635,6 +674,9 @@ class NettyConnector implements Connector {
                     // the entity-bearing HTTP/2 request owns its connection exclusively: the connection
                     // is returned to the exclusive pool once the request completes
                     responseDone.whenComplete((_r, th) -> {
+                        if (borrowLimit != null) {
+                            borrowLimit.release();
+                        }
                         if (th == null) {
                             addPooledHttp2(ch, connections, poolKey, requestConfiguration, responseDone);
                         } else {
@@ -658,6 +700,9 @@ class NettyConnector implements Connector {
 
             if (!isHttp2) {
             responseDone.whenComplete((_r, th) -> {
+               if (borrowLimit != null) {
+                  borrowLimit.release();
+               }
                ch.pipeline().remove(READ_TIMEOUT_HANDLER);
                ch.pipeline().remove(clientHandler);
 
