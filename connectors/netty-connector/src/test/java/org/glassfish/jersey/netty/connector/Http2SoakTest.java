@@ -71,6 +71,7 @@ import jakarta.ws.rs.core.Response;
  * fifty over the very same connection, so the same connection budget of one connection per
  * destination serves both phases of the proof. It runs only when the duration is configured:
  * {@code SOAK_MINUTES=30 mvn test -Dtest=Http2SoakTest}.
+ */
 public class Http2SoakTest {
 
     /** The server port, so the stream handler can compose the redirect location. */
