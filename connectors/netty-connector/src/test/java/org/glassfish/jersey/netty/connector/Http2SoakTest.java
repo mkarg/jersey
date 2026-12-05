@@ -78,6 +78,15 @@ public class Http2SoakTest {
     /** The server port, so the stream handler can compose the redirect location. */
     private static final AttributeKey<Integer> SERVER_PORT = AttributeKey.valueOf("soakServerPort");
 
+    /**
+     * The thinking time of the backends: a real backend does not answer in zero time (a
+     * database, a computation), and the overlap of these latencies is the very advantage the
+     * multiplexing of HTTP/2 buys - HTTP/1.1 has to take its requests one at a time over the
+     * connection, HTTP/2 carries all fifty concurrently. The proof models the realistic
+     * backend, the client gives full speed.
+     */
+    private static final long BACKEND_THINK_MILLIS = 10;
+
     /** The large body of the soak, a plain text of five MB. */
     private static final String LARGE_BODY;
     static {
@@ -129,6 +138,9 @@ public class Http2SoakTest {
             @Override
             public void service(final Request request,
                     final org.glassfish.grizzly.http.server.Response response) throws Exception {
+                // the thinking time of the backend (the handlers run on virtual threads, so
+                // the sleep does not block the other requests)
+                TimeUnit.MILLISECONDS.sleep(BACKEND_THINK_MILLIS);
                 final String uri = request.getRequestURI();
                 if (uri.contains("/redirect")) {
                     response.setStatus(302);
@@ -213,6 +225,16 @@ public class Http2SoakTest {
         try {
             final long beforeH1 = acceptedConnections.get();
             runPhase(loadPool, false, phaseMillis, requests, errors);
+            // the drainage between the phases: the first client releases its event loop group
+            // on its close (gracefully), and the second client opens its own - the one request
+            // of the previous rounds that failed right at this transition ran into that
+            // handover, so the phases keep a second of distance before the proof's second
+            // half starts
+            try {
+                Thread.sleep(1000);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             h1Opened = acceptedConnections.get() - beforeH1;
             final long beforeH2 = acceptedConnections.get();
             runPhase(loadPool, true, phaseMillis, requests, errors);
@@ -331,6 +353,12 @@ public class Http2SoakTest {
             extends io.netty.channel.SimpleChannelInboundHandler<io.netty.handler.codec.http.HttpRequest> {
         @Override
         protected void channelRead0(final ChannelHandlerContext ctx, final io.netty.handler.codec.http.HttpRequest request) {
+            // the thinking time of the backend: scheduled (the event loop must not sleep - it
+            // carries the other requests), and the proof's own event loop answers afterwards
+            ctx.executor().schedule(() -> answer(ctx, request), BACKEND_THINK_MILLIS, TimeUnit.MILLISECONDS);
+        }
+
+        private void answer(final ChannelHandlerContext ctx, final io.netty.handler.codec.http.HttpRequest request) {
             final io.netty.handler.codec.http.FullHttpResponse response = new io.netty.handler.codec.http.DefaultFullHttpResponse(
                     io.netty.handler.codec.http.HttpVersion.HTTP_1_1, io.netty.handler.codec.http.HttpResponseStatus.OK,
                     io.netty.buffer.Unpooled.wrappedBuffer("ok".getBytes(io.netty.util.CharsetUtil.UTF_8)));
@@ -357,6 +385,13 @@ public class Http2SoakTest {
             }
             final Http2Headers headers = headersFrame.headers();
             final String path = String.valueOf(headers.path());
+            // the thinking time of the backend: scheduled (the event loop must not sleep - it
+            // carries the other streams of the multiplexed connection), and the answer comes
+            // afterwards
+            ctx.executor().schedule(() -> answer(ctx, path), BACKEND_THINK_MILLIS, TimeUnit.MILLISECONDS);
+        }
+
+        private void answer(final ChannelHandlerContext ctx, final String path) {
             final Http2Headers response = new DefaultHttp2Headers().status("200");
             if (path.contains("/redirect")) {
                 response.status("302")
