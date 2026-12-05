@@ -156,9 +156,10 @@ public class Http2SoakTest {
              protected void initChannel(final SocketChannel ch) {
                  acceptedConnections.incrementAndGet();
                  ch.attr(SERVER_PORT).set(nettyPort);
-                 ch.pipeline().addLast(
-                         Http2FrameCodecBuilder.forServer().build(),
-                         new Http2MultiplexHandler(new SoakServerStreamHandler()));
+                 // the raw server speaks both protocols: the first bytes decide - the HTTP/2
+                 // prior knowledge preface leads into the HTTP/2 pipeline, everything else is
+                 // HTTP/1.1 (the proof runs both protocols against both backends)
+                 ch.pipeline().addLast(new ProtocolSnifferHandler());
              }
          });
         serverChannel = b.bind(0).sync().channel();
@@ -283,6 +284,56 @@ public class Http2SoakTest {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * The protocol sniffer of the raw server: the first bytes of a connection decide its
+     * pipeline - the HTTP/2 prior knowledge preface ("PRI ") leads into the HTTP/2 pipeline
+     * (the frame codec and the stream multiplexer with the soak scenarios), everything else
+     * leads into the HTTP/1.1 pipeline (the server codec and the plain soak responses), so
+     * the server carries both protocols of the proof on one port.
+     */
+    private static final class ProtocolSnifferHandler extends io.netty.handler.codec.ByteToMessageDecoder {
+        @Override
+        protected void decode(final ChannelHandlerContext ctx, final io.netty.buffer.ByteBuf in,
+                final java.util.List<Object> out) {
+            if (in.readableBytes() < 4) {
+                return;
+            }
+            final boolean http2 = in.getByte(in.readerIndex()) == 'P'
+                    && in.getByte(in.readerIndex() + 1) == 'R'
+                    && in.getByte(in.readerIndex() + 2) == 'I';
+            if (http2) {
+                ctx.pipeline().addLast(
+                        Http2FrameCodecBuilder.forServer().build(),
+                        new Http2MultiplexHandler(new SoakServerStreamHandler()));
+            } else {
+                ctx.pipeline().addLast(
+                        new io.netty.handler.codec.http.HttpServerCodec(),
+                        new PlainHttp1SoakHandler());
+            }
+            ctx.pipeline().remove(this);
+            out.add(in.readBytes(in.readableBytes()));
+        }
+    }
+
+    /**
+     * The plain HTTP/1.1 responses of the raw server: the small plain text of the proof, with
+     * the content length and the keep alive of the connection reuse.
+     */
+    private static final class PlainHttp1SoakHandler
+            extends io.netty.channel.SimpleChannelInboundHandler<io.netty.handler.codec.http.HttpRequest> {
+        @Override
+        protected void channelRead0(final ChannelHandlerContext ctx, final io.netty.handler.codec.http.HttpRequest request) {
+            final io.netty.handler.codec.http.FullHttpResponse response = new io.netty.handler.codec.http.DefaultFullHttpResponse(
+                    io.netty.handler.codec.http.HttpVersion.HTTP_1_1, io.netty.handler.codec.http.HttpResponseStatus.OK,
+                    io.netty.buffer.Unpooled.wrappedBuffer("ok".getBytes(io.netty.util.CharsetUtil.UTF_8)));
+            response.headers().set(io.netty.handler.codec.http.HttpHeaderNames.CONTENT_LENGTH, 2);
+            io.netty.handler.codec.http.HttpUtil.setContentLength(response, 2);
+            io.netty.handler.codec.http.HttpUtil.setKeepAlive(response,
+                    io.netty.handler.codec.http.HttpUtil.isKeepAlive(request));
+            ctx.writeAndFlush(response);
         }
     }
 
