@@ -64,7 +64,7 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
 /**
- * The soak of the HTTP/2 connector: the proof that HTTP/2 significantly outperforms HTTP/1.1
+ * The soak of the HTTP/2 connector (the proof round, repeated): the proof that HTTP/2 significantly outperforms HTTP/1.1
  * without a single error, whatever the backend. The same sustained full speed load (fifty
  * concurrent requests, no brake) runs against two HTTP/2 backends (the raw Netty server and
  * the Grizzly server, addressed in a round robin) over just two physical connections - one
