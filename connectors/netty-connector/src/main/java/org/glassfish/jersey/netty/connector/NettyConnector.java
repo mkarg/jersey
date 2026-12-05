@@ -704,9 +704,6 @@ class NettyConnector implements Connector {
 
             if (!isHttp2) {
             responseDone.whenComplete((_r, th) -> {
-               if (borrowed != null) {
-                  borrowed.release();
-               }
                ch.pipeline().remove(READ_TIMEOUT_HANDLER);
                ch.pipeline().remove(clientHandler);
 
@@ -743,6 +740,14 @@ class NettyConnector implements Connector {
                   // if responseAvailable has been completed, no-op: jersey will encounter IOException while reading response body
                   // if responseAvailable has not been completed, abort
                   responseAvailable.completeExceptionally(th);
+               }
+               } finally {
+                  // the borrow of the connection ends here: the connection has returned (it
+                  // is pooled or closed now), so the waiter that wakes up sees the pool in
+                  // its final state and finds the returned connection instead of opening one
+                  if (borrowed != null) {
+                     borrowed.release();
+                  }
                }
             });
             }
