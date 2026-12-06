@@ -678,9 +678,11 @@ class NettyConnector implements Connector {
                     // the entity-bearing HTTP/2 request owns its connection exclusively: the connection
                     // is returned to the exclusive pool once the request completes
                     responseDone.whenComplete((_r, th) -> {
-                        if (borrowed != null) {
-                            borrowed.release();
-                        }
+                        // the release of the borrow happens in the finally of this block: the
+                        // returning of the connection (its pooling or its close) must be visible
+                        // to the waiter that wakes up, otherwise it finds an empty pool and
+                        // opens a connection of its own (a connection creep under the limit)
+                        try {
                         if (th == null) {
                             addPooledHttp2(ch, connections, poolKey, requestConfiguration, responseDone);
                         } else {
@@ -692,6 +694,11 @@ class NettyConnector implements Connector {
                                 retireDrainingConnection(ch, router);
                             } else {
                                 ch.close();
+                            }
+                        }
+                        } finally {
+                            if (borrowed != null) {
+                                borrowed.release();
                             }
                         }
                     });

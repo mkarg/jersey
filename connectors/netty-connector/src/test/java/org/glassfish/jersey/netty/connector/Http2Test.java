@@ -522,6 +522,42 @@ public class Http2Test {
     }
 
     /**
+     * The race of the abandon with the end of the stream: a small response is opened and closed
+     * without reading its body, so the stream's END_STREAM is on its way (or in the very
+     * buffer) while the close cancels the stream. The reset of a closed stream would be a
+     * protocol error that kills the whole connection - the cancel has to yield to the end
+     * (or be safely swallowed), and the connection has to carry all the follow up requests.
+     */
+    @Test
+    public void testAbandonedStreamRacingItsEndDoesNotKillTheConnection() throws Exception {
+        try (Client client = http2Client()) {
+            // the warmup settles the server's settings, so the requests share the connection
+            try (Response warmup = client.target("http://localhost:" + port + "/small")
+                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                assertEquals(200, warmup.getStatus());
+            }
+            // the abandon racing the end: twenty times a small body is opened and closed
+            // right away, so the cancel of the stream meets the END_STREAM that is on its
+            // way - both sides of the race are hit over the repetitions
+            for (int i = 0; i < 20; i++) {
+                try (Response small = client.target("http://localhost:" + port + "/small")
+                        .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                    small.readEntity(java.io.InputStream.class).close();
+                }
+            }
+            // the follow up request proves the connection survived every racing abandon: a
+            // reset of a closed stream would have killed it, and the client would have opened
+            // a second one
+            try (Response ok = client.target("http://localhost:" + port + "/small")
+                    .request(MediaType.TEXT_PLAIN_TYPE).get()) {
+                assertEquals(200, ok.getStatus());
+                assertEquals("ok", ok.readEntity(String.class));
+            }
+            assertEquals(1, acceptedConnections.get());
+        }
+    }
+
+    /**
      * The HTTP/2 multiplexing: many concurrent requests share one connection as concurrent streams
      * (instead of one connection per request), and every response is routed to its own request
      * (the unique query echo proves no response is delivered to the wrong request).
